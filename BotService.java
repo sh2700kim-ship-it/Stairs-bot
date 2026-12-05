@@ -116,12 +116,12 @@ public class BotService extends Service {
         final String[] txt = new String[n];
         for (int k = 0; k < n; k++) { copy[k] = ring[(start + k) % RING].clone(); txt[k] = ringTxt[(start + k) % RING]; }
         gameNo++;
-        final String name = new java.text.SimpleDateFormat("MMdd_HHmmss", java.util.Locale.US).format(new java.util.Date()) + "_" + steps + "칸";
+        final String name = new java.text.SimpleDateFormat("MMdd_HHmmss", java.util.Locale.US).format(new java.util.Date()) + "_" + steps;
         ringN = 0;
         new Thread(() -> {
             try {
                 java.io.File dir = new java.io.File(getExternalFilesDir(null), "end_" + name);
-                if (!dir.mkdirs() && !dir.isDirectory()) return;
+                if (!dir.mkdirs() && !dir.isDirectory()) { writeLog("장면 저장 실패: 폴더를 못 만듦 " + dir); return; }
                 java.io.FileWriter w = new java.io.FileWriter(new java.io.File(dir, "frames.txt"));
                 for (int k = 0; k < n; k++) {
                     android.graphics.Bitmap bm = android.graphics.Bitmap.createBitmap(copy[k], hw, hh, android.graphics.Bitmap.Config.ARGB_8888);
@@ -132,7 +132,10 @@ public class BotService extends Service {
                     w.write(String.format(java.util.Locale.US, "%03d %s\n", k, txt[k]));
                 }
                 w.close();
-            } catch (Exception ignored) {}
+                writeLog("장면 저장 완료: end_" + name + " (" + n + "장)");
+            } catch (Throwable e) {
+                writeLog("장면 저장 실패: " + e);
+            }
         }, "stairs-save").start();
     }
 
@@ -241,7 +244,7 @@ public class BotService extends Service {
     };
 
     /** 기록: 폰의 Android/data/com.stairsbot/files/stairs_*.txt (PC 의 pull_stairs_log.bat 로 가져감) */
-    private void writeLog(String s) {
+    private synchronized void writeLog(String s) {
         try {
             if (logW == null) {
                 java.io.File dir = getExternalFilesDir(null);
