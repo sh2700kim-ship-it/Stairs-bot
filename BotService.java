@@ -60,7 +60,7 @@ public class BotService extends Service {
     private byte[] buf;
     private int frames = 0;
     private long statT = 0;
-    private double fps = 0;
+    private double fps = 0, msOcr = 0, msStep = 0;
     private String lastLog = "";
     private int best = 0;
 
@@ -263,7 +263,9 @@ public class BotService extends Service {
                 return;
             }
         }
+        long tA = System.nanoTime();
         b.scoreNow = com.stairsbot.core.ScoreOcr.read(px, pw, ph);
+        long tB = System.nanoTime();
         int before = b.steps;
         try {
             b.step(px, pw, ph, now, touch);
@@ -271,6 +273,9 @@ public class BotService extends Service {
             writeLog("오류 " + e);
             b.reset();
         }
+        long tC = System.nanoTime();
+        msOcr = 0.9 * msOcr + 0.1 * (tB - tA) / 1e6;
+        msStep = 0.9 * msStep + 0.1 * (tC - tB) / 1e6;
         if (b.kind.startsWith("게임 화면 아님")) clearTaps();
         if (b.ended != null) {
             int n = b.ended;
@@ -288,8 +293,10 @@ public class BotService extends Service {
         if (t - statT > 700) {
             fps = frames * 1000.0 / Math.max(1, t - statT);
             frames = 0; statT = t;
-            updateStatus(String.format(java.util.Locale.KOREA, "%.0ffps %s %d칸 (최고 %d) | %s | %s",
-                    fps, versus ? "대결" : "솔로", b.steps, best, b.kind, lastLog));
+            updateStatus(String.format(java.util.Locale.KOREA, "%.0ffps(계산 %.0fms) %s %d칸 (최고 %d) | %s | %s",
+                    fps, msOcr + msStep, versus ? "대결" : "솔로", b.steps, best, b.kind, lastLog));
+            writeLog(String.format(java.util.Locale.US, "속도 %.0ffps 점수읽기 %.1fms 판단 %.1fms (계단찾기 %.1f 카메라 %.1f) 모양%d개 줄%d",
+                    fps, msOcr, msStep, b.V.msMatch, b.V.msShift, b.V.bank.size(), touch.qlen()));
         }
     }
 

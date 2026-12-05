@@ -119,9 +119,17 @@ public final class StairsVision {
     public double shiftX, shiftY;
 
     /** 반환: 카메라 이동량 {dx, dy} */
+    public double msMatch, msShift;      // 처리 시간 (폰 속도 확인용)
+
     public double[] update() {
+        long t0 = System.nanoTime();
         match();
-        return shift();
+        long t1 = System.nanoTime();
+        double[] s = shift();
+        long t2 = System.nanoTime();
+        msMatch = 0.9 * msMatch + 0.1 * (t1 - t0) / 1e6;
+        msShift = 0.9 * msShift + 0.1 * (t2 - t1) / 1e6;
+        return s;
     }
 
     /** 계단 찾기만 다시 (모양을 새로 배운 직후) */
@@ -166,14 +174,44 @@ public final class StairsVision {
         for (double[] tm : tmaxT) Arrays.fill(tm, -1);
         final List<float[]> useHf = useH;
         final int fya = hya, fyb = hyb;
+        // 폰에서 빠르게: ① 2칸 간격으로만 대충 계산 → ② 값이 큰 곳 주변만 빠짐없이 계산
+        //  (계단 칸 모양은 크고 뚜렷해서 2칸 간격 안에서도 0.45 넘게 잡힘. 나머지 자리는 0.45 아래로만 채워 근거로 안 씀)
+        if (done2 == null || done2.length != W2 * H2) done2 = new boolean[W2 * H2];
+        Arrays.fill(done2, false);
         Runnable[] jobs = new Runnable[NT];
         for (int ti = 0; ti < NT; ti++) {
             final int tid = ti;
             jobs[ti] = () -> {
-                for (int hy = fya + tid; hy < fyb; hy += NT) nccRow(hy, useHf, tmaxT[tid], n);
+                for (int hy = fya + 2 * tid; hy < fyb; hy += 2 * NT) nccRow(hy, useHf, tmaxT[tid], n, 2, 0, W2);
             };
         }
         runAll(jobs);
+        // 큰 값 주변 (±2) 을 촘촘히
+        final List<int[]> spots = new ArrayList<>();
+        for (int hy = fya; hy < fyb; hy += 2)
+            for (int hx = HTW / 2; hx < W2; hx += 2)
+                if (r2[hy * W2 + hx] > 0.45f) spots.add(new int[]{hx, hy});
+        for (int[] sp : spots)
+            for (int yy = Math.max(fya, sp[1] - 2); yy <= Math.min(fyb - 1, sp[1] + 2); yy++)
+                for (int xx = Math.max(0, sp[0] - 2); xx <= Math.min(W2 - 1, sp[0] + 2); xx++)
+                    done2[yy * W2 + xx] = true;     // 계산할 자리 표시
+        for (int ti = 0; ti < NT; ti++) {
+            final int tid = ti;
+            jobs[ti] = () -> {
+                for (int hy = fya + tid; hy < fyb; hy += NT) nccRowMarked(hy, useHf, tmaxT[tid], n);
+            };
+        }
+        runAll(jobs);
+        // 나머지 자리: 가까운 대충 값 (최대 0.45)
+        for (int hy = fya; hy < fyb; hy++)
+            for (int hx = 0; hx < W2; hx++) {
+                int i = hy * W2 + hx;
+                if (done2[i] || ((hy - fya) % 2 == 0 && (hx - HTW / 2) % 2 == 0 && hx >= HTW / 2)) continue;
+                int cy = fya + ((hy - fya) / 2) * 2, cx = HTW / 2 + Math.max(0, (hx - HTW / 2) / 2) * 2;
+                cx = Math.min(cx, W2 - 1);
+                float cv = r2[cy * W2 + cx];
+                r2[i] = cv < -0.99f ? -1f : Math.min(cv, 0.45f);
+            }
         for (double[] tm : tmaxT) for (int k = 0; k < nT; k++) tmax[k] = Math.max(tmax[k], tm[k]);
         for (int k = 0; k < useIdx.size(); k++) {
             int bi = useIdx.get(k);
@@ -245,31 +283,45 @@ public final class StairsVision {
         }
     }
 
-    private void nccRow(int hy, List<float[]> useH, double[] tmax, int n) {
+    private boolean[] done2;
+
+    private void nccRow(int hy, List<float[]> useH, double[] tmax, int n, int step, int x0s, int x1s) {
         int y0 = hy - HTH / 2;
         if (y0 < 0 || y0 + HTH > H2) return;
-        final int W1 = W2 + 1;
+        for (int hx = HTW / 2; hx + HTW - HTW / 2 <= W2; hx += step) nccAt(hx, hy, y0, useH, tmax, n);
+    }
+
+    private void nccRowMarked(int hy, List<float[]> useH, double[] tmax, int n) {
+        int y0 = hy - HTH / 2;
+        if (y0 < 0 || y0 + HTH > H2) return;
         for (int hx = HTW / 2; hx + HTW - HTW / 2 <= W2; hx++) {
-            int x0 = hx - HTW / 2;
-            double s1 = i1[(y0 + HTH) * W1 + x0 + HTW] - i1[y0 * W1 + x0 + HTW] - i1[(y0 + HTH) * W1 + x0] + i1[y0 * W1 + x0];
-            double s2 = i2[(y0 + HTH) * W1 + x0 + HTW] - i2[y0 * W1 + x0 + HTW] - i2[(y0 + HTH) * W1 + x0] + i2[y0 * W1 + x0];
-            double var = s2 - s1 * s1 / n;
-            if (var < 1e-3) continue;
-            double den = Math.sqrt(var);
-            float best = -1f;
-            for (int k = 0; k < useH.size(); k++) {
-                float[] t = useH.get(k);
-                float acc = 0;
-                for (int ty = 0; ty < HTH; ty++) {
-                    int go = (y0 + ty) * W2 + x0, to = ty * HTW;
-                    for (int tx = 0; tx < HTW; tx++) acc += t[to + tx] * g2[go + tx];
-                }
-                float v = (float) (acc / den);
-                if (v > best) best = v;
-                if (v > tmax[k]) tmax[k] = v;
-            }
-            r2[hy * W2 + hx] = best;
+            if (!done2[hy * W2 + hx]) continue;
+            if ((hy - (ya / 2)) % 2 == 0 && (hx - HTW / 2) % 2 == 0) continue;   // 이미 계산한 자리
+            nccAt(hx, hy, y0, useH, tmax, n);
         }
+    }
+
+    private void nccAt(int hx, int hy, int y0, List<float[]> useH, double[] tmax, int n) {
+        final int W1 = W2 + 1;
+        int x0 = hx - HTW / 2;
+        double s1 = i1[(y0 + HTH) * W1 + x0 + HTW] - i1[y0 * W1 + x0 + HTW] - i1[(y0 + HTH) * W1 + x0] + i1[y0 * W1 + x0];
+        double s2 = i2[(y0 + HTH) * W1 + x0 + HTW] - i2[y0 * W1 + x0 + HTW] - i2[(y0 + HTH) * W1 + x0] + i2[y0 * W1 + x0];
+        double var = s2 - s1 * s1 / n;
+        if (var < 1e-3) return;
+        double den = Math.sqrt(var);
+        float best = -1f;
+        for (int k = 0; k < useH.size(); k++) {
+            float[] t = useH.get(k);
+            float acc = 0;
+            for (int ty = 0; ty < HTH; ty++) {
+                int go = (y0 + ty) * W2 + x0, to = ty * HTW;
+                for (int tx = 0; tx < HTW; tx++) acc += t[to + tx] * g2[go + tx];
+            }
+            float vv = (float) (acc / den);
+            if (vv > best) best = vv;
+            if (vv > tmax[k]) tmax[k] = vv;
+        }
+        r2[hy * W2 + hx] = best;
     }
 
     /** 원래 크기 정규화 상관 (중심 x,y) */
