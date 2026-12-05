@@ -1,0 +1,37 @@
+name: APK 빌드
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: 빌드
+        run: gradle assembleDebug --no-daemon
+      - name: APK 이름 정리
+        run: cp build/outputs/apk/debug/*.apk StairsBot.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: StairsBot-apk
+          path: StairsBot.apk
+      - name: 최신 APK 를 Releases 에 올리기 (폰에서 바로 받기용)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: 최신 빌드
+          prerelease: false
+          make_latest: true
+          files: StairsBot.apk
