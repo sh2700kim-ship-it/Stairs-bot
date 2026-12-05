@@ -55,7 +55,7 @@ public class BotService extends Service {
     private volatile boolean running = false;
     private volatile boolean versus = false;
     private volatile StairsBot bot = new StairsBot(false);
-    private int pw, ph, sw, sh;
+    private int pw, ph, sw, sh, cw, ch;
     private int[] px;
     private byte[] buf;
     private int frames = 0;
@@ -168,11 +168,13 @@ public class BotService extends Service {
         sw = dm.widthPixels;
         sh = dm.heightPixels;
         // PC 봇의 작업 화면과 같은 폭 360 으로 받음
+        // 화면을 2배(720 폭)로 받아서 2x2 평균으로 360 폭으로 줄임 (PC 봇처럼 부드럽게 줄여야 도트 계단 모양이 안 깨짐)
         pw = 360;
         ph = Math.round(sh * (float) pw / sw);
+        cw = pw * 2; ch = ph * 2;
         px = new int[pw * ph];
-        reader = ImageReader.newInstance(pw, ph, PixelFormat.RGBA_8888, 3);
-        vd = projection.createVirtualDisplay("stairsbot", pw, ph, dm.densityDpi,
+        reader = ImageReader.newInstance(cw, ch, PixelFormat.RGBA_8888, 3);
+        vd = projection.createVirtualDisplay("stairsbot", cw, ch, dm.densityDpi,
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader.getSurface(), null, wh);
         reader.setOnImageAvailableListener(r -> onFrame(), wh);
         SharedPreferences sp = getSharedPreferences("stairs", MODE_PRIVATE);
@@ -273,9 +275,13 @@ public class BotService extends Service {
             if (buf == null || buf.length < need) buf = new byte[need];
             bb.get(buf, 0, need);
             for (int y = 0; y < ph; y++) {
-                int o = y * rs, q = y * pw;
-                for (int x = 0; x < pw; x++, o += ps)
-                    px[q + x] = ((buf[o] & 255) << 16) | ((buf[o + 1] & 255) << 8) | (buf[o + 2] & 255);
+                int o0 = (2 * y) * rs, o1 = o0 + rs, q = y * pw;
+                for (int x = 0; x < pw; x++, o0 += 2 * ps, o1 += 2 * ps) {
+                    int r = (buf[o0] & 255) + (buf[o0 + ps] & 255) + (buf[o1] & 255) + (buf[o1 + ps] & 255);
+                    int g = (buf[o0 + 1] & 255) + (buf[o0 + ps + 1] & 255) + (buf[o1 + 1] & 255) + (buf[o1 + ps + 1] & 255);
+                    int b = (buf[o0 + 2] & 255) + (buf[o0 + ps + 2] & 255) + (buf[o1 + 2] & 255) + (buf[o1 + ps + 2] & 255);
+                    px[q + x] = (((r + 2) >> 2) << 16) | (((g + 2) >> 2) << 8) | ((b + 2) >> 2);
+                }
             }
         } finally {
             img.close();
