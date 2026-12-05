@@ -265,7 +265,7 @@ public final class StairsVision {
         blocks.addAll(keep);
     }
 
-    public static int RF = 4;     // 후보 주변 정밀 계산 범위 (±px)
+    public static int RF = 2;     // 후보 주변 정밀 계산 범위 (±px)
     static final int NT = Math.max(1, Math.min(4, Runtime.getRuntime().availableProcessors()));
     private static final java.util.concurrent.ExecutorService POOL = java.util.concurrent.Executors.newFixedThreadPool(NT, r -> {
         Thread t = new Thread(r, "stairs-ncc");
@@ -325,20 +325,38 @@ public final class StairsVision {
     }
 
     /** 원래 크기 정규화 상관 (중심 x,y) */
+    private double[] f1, f2;      // 원래 크기 적분 영상 (정밀 계산 창 합용)
+    private int fStamp = -1;
+
+    private void fullIntegral() {
+        if (fStamp == nowI) return;
+        fStamp = nowI;
+        int W1 = W + 1;
+        if (f1 == null || f1.length != W1 * (H + 1)) { f1 = new double[W1 * (H + 1)]; f2 = new double[W1 * (H + 1)]; }
+        for (int y = 0; y < H; y++) {
+            double s1 = 0, s2 = 0;
+            for (int x = 0; x < W; x++) {
+                double v = g[y * W + x];
+                s1 += v; s2 += v * v;
+                f1[(y + 1) * W1 + x + 1] = f1[y * W1 + x + 1] + s1;
+                f2[(y + 1) * W1 + x + 1] = f2[y * W1 + x + 1] + s2;
+            }
+        }
+    }
+
     double fullNcc(int cx, int cy, List<float[]> ts) {
         int x0 = cx - TW / 2, y0 = cy - TH / 2;
         if (x0 < 0 || y0 < 0 || x0 + TW > W || y0 + TH > H) return -2;
-        double s1 = 0, s2 = 0;
-        for (int ty = 0; ty < TH; ty++) {
-            int go = (y0 + ty) * W + x0;
-            for (int tx = 0; tx < TW; tx++) { double v = g[go + tx]; s1 += v; s2 += v * v; }
-        }
+        fullIntegral();
+        int W1 = W + 1;
+        double s1 = f1[(y0 + TH) * W1 + x0 + TW] - f1[y0 * W1 + x0 + TW] - f1[(y0 + TH) * W1 + x0] + f1[y0 * W1 + x0];
+        double s2 = f2[(y0 + TH) * W1 + x0 + TW] - f2[y0 * W1 + x0 + TW] - f2[(y0 + TH) * W1 + x0] + f2[y0 * W1 + x0];
         int n = TH * TW;
         double var = s2 - s1 * s1 / n;
         if (var < 1e-3) return -1;
         double den = Math.sqrt(var), best = -1;
         for (float[] t : ts) {
-            double acc = 0;
+            float acc = 0;
             for (int ty = 0; ty < TH; ty++) {
                 int go = (y0 + ty) * W + x0, to = ty * TW;
                 for (int tx = 0; tx < TW; tx++) acc += t[to + tx] * g[go + tx];
@@ -436,7 +454,7 @@ public final class StairsVision {
     // ── 카메라 이동량 (위상 상관 + 칸끼리 맞추기 + 기준 프레임)
     private double[] prevReg = null, win = null;
     private int regW, regH;
-    private static final int PR = 256, PC = 128;
+    private static final int PR = 128, PC = 64;
     private double[] reg0, bufA, bufB, bufC, bufD, bufE, bufF;   // 1/4 크기로 계산 (대략값만 쓰고 칸끼리 맞추기로 정확히 바로잡음)
     private final Fft fr = new Fft(PR), fc = new Fft(PC);
     private double[] pre, pim;      // 직전 프레임 스펙트럼
@@ -451,17 +469,17 @@ public final class StairsVision {
     private double[] shift() {
         if (resetFlow) { clearPrev(); resetFlow = false; }
         int a = (int) (0.10 * H), b = (int) (0.78 * H);
-        int rw = W / 4, rh = (b - a) / 4;
+        int rw = W / 8, rh = (b - a) / 8;
         if (reg0 == null || reg0.length != rw * rh) reg0 = new double[rw * rh];
         double[] reg = reg0;
         for (int y = 0; y < rh; y++)
             for (int x = 0; x < rw; x++) {
                 double sm = 0;
-                for (int yy = 0; yy < 4; yy++) {
-                    int o = (a + 4 * y + yy) * W + 4 * x;
-                    sm += g[o] + g[o + 1] + g[o + 2] + g[o + 3];
+                for (int yy = 0; yy < 8; yy++) {
+                    int o = (a + 8 * y + yy) * W + 8 * x;
+                    for (int xx = 0; xx < 8; xx++) sm += g[o + xx];
                 }
-                reg[y * rw + x] = sm / 16;
+                reg[y * rw + x] = sm / 64;
             }
         double sx = 0, sy = 0;
         boolean have = false;
@@ -507,7 +525,7 @@ public final class StairsVision {
             if (tx > PC / 2.0) tx -= PC;
             if (ty > PR / 2.0) ty -= PR;
             // OpenCV phaseCorrelate(prev, cur) 부호: 지금 프레임이 (dx,dy) 만큼 밀림
-            double dxp = -tx * 4, dyp = -ty * 4;
+            double dxp = -tx * 8, dyp = -ty * 8;
             if (resp > 0.1 && dyp > -1 && dyp < 70 && Math.abs(Math.abs(dxp) - dyp * DX / DY) < 2 + 0.3 * dyp) {
                 sx = dxp; sy = dyp; have = true;
             }
