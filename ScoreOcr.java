@@ -7,6 +7,9 @@ import java.util.List;
 /** 화면 위 점수 숫자 읽기 (픽셀 글꼴 3x5). 솔로: 가운데 위 / 대결: 왼쪽 위(내 점수). PC score_ocr.py 와 같음 */
 public final class ScoreOcr {
     private ScoreOcr() {}
+    // 매번 새로 만들지 않고 다시 씀 (폰에서 메모리 청소로 느려지지 않게). 한 스레드에서만 부름
+    private static int[] LAB = new int[0], STACK = new int[0];
+    private static boolean[] CREAM = new boolean[0];
 
     private static final String[] GL = {"####.##.##.####", "##..#..#..#.###", "###..#####..###", "###..####..####",
             "#.##.##.####..#", "####..###..####", "####..####.####", "####.#..#..#..#",
@@ -28,8 +31,10 @@ public final class ScoreOcr {
         double sy = H / 780.0, sx = W / 360.0;
         int a = (int) (y0 * sy), b = (int) (y1 * sy);
         int bh = b - a;
-        int[] lab = new int[W * bh];
-        boolean[] cream = new boolean[W * bh];
+        if (LAB.length < W * bh) { LAB = new int[W * bh]; CREAM = new boolean[W * bh]; STACK = new int[W * bh]; }
+        int[] lab = LAB;
+        boolean[] cream = CREAM;
+        java.util.Arrays.fill(lab, 0, W * bh, 0);
         for (int y = 0; y < bh; y++)
             for (int x = 0; x < W; x++) {
                 int c = px[(a + y) * W + x];
@@ -38,7 +43,7 @@ public final class ScoreOcr {
             }
         // 8방향 연결 덩어리 (PC 와 같게)
         List<int[]> st = new ArrayList<>();     // x,y,w,h,area,label
-        int[] stack = new int[W * bh];
+        int[] stack = STACK;
         int nl = 0;
         for (int i = 0; i < W * bh; i++) {
             if (!cream[i] || lab[i] != 0) continue;

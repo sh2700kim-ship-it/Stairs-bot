@@ -39,17 +39,18 @@ public final class StairsVision {
     }
 
     // ── 화면 → 흑백 360 폭 (면적 평균)
+    private float[] gy;
+
     public void work(int[] px, int pw, int ph) {
         W = WW;
         H = (int) Math.round(ph * (double) WW / pw);
         if (g == null || g.length != W * H) { g = new float[W * H]; r = new float[W * H]; }
-        float[] gy = new float[pw * ph];
+        float[] dst = (pw == W && ph == H) ? g : (gy != null && gy.length == pw * ph ? gy : (gy = new float[pw * ph]));
         for (int i = 0; i < pw * ph; i++) {
             int c = px[i];
-            gy[i] = (((c >> 16) & 255) * 4899 + ((c >> 8) & 255) * 9617 + (c & 255) * 1868 + 8192) >> 14;
+            dst[i] = (((c >> 16) & 255) * 4899 + ((c >> 8) & 255) * 9617 + (c & 255) * 1868 + 8192) >> 14;
         }
-        if (pw == W && ph == H) { System.arraycopy(gy, 0, g, 0, g.length); return; }
-        areaResize(gy, pw, ph, g, W, H);
+        if (dst != g) areaResize(gy, pw, ph, g, W, H);
     }
 
     static void areaResize(float[] src, int sw, int sh, float[] dst, int dw, int dh) {
@@ -383,7 +384,8 @@ public final class StairsVision {
     // ── 카메라 이동량 (위상 상관 + 칸끼리 맞추기 + 기준 프레임)
     private double[] prevReg = null, win = null;
     private int regW, regH;
-    private static final int PR = 256, PC = 128;   // 1/4 크기로 계산 (대략값만 쓰고 칸끼리 맞추기로 정확히 바로잡음)
+    private static final int PR = 256, PC = 128;
+    private double[] reg0, bufA, bufB, bufC, bufD, bufE, bufF;   // 1/4 크기로 계산 (대략값만 쓰고 칸끼리 맞추기로 정확히 바로잡음)
     private final Fft fr = new Fft(PR), fc = new Fft(PC);
     private double[] pre, pim;      // 직전 프레임 스펙트럼
     private List<double[]> pblocks = null, kblocks = null;
@@ -398,7 +400,8 @@ public final class StairsVision {
         if (resetFlow) { clearPrev(); resetFlow = false; }
         int a = (int) (0.10 * H), b = (int) (0.78 * H);
         int rw = W / 4, rh = (b - a) / 4;
-        double[] reg = new double[rw * rh];
+        if (reg0 == null || reg0.length != rw * rh) reg0 = new double[rw * rh];
+        double[] reg = reg0;
         for (int y = 0; y < rh; y++)
             for (int x = 0; x < rw; x++) {
                 double sm = 0;
@@ -418,12 +421,16 @@ public final class StairsVision {
                     win[y * rw + x] = (0.5 - 0.5 * Math.cos(2 * Math.PI * x / (rw - 1))) * (0.5 - 0.5 * Math.cos(2 * Math.PI * y / (rh - 1)));
             pre = null;
         }
-        double[] re = new double[PR * PC], im = new double[PR * PC];
+        if (bufA == null) { bufA = new double[PR * PC]; bufB = new double[PR * PC]; bufC = new double[PR * PC]; bufD = new double[PR * PC]; bufE = new double[PR * PC]; bufF = new double[PR * PC]; }
+        double[] re = pre == bufA ? bufC : bufA, im = pre == bufA ? bufD : bufB;
+        if (pre == null) { re = bufA; im = bufB; }
+        java.util.Arrays.fill(re, 0); java.util.Arrays.fill(im, 0);
         for (int y = 0; y < rh && y < PR; y++)
             for (int x = 0; x < rw && x < PC; x++) re[y * PC + x] = reg[y * rw + x] * win[y * rw + x];
         Fft.fft2(re, im, PR, PC, fr, fc, false);
         if (pre != null) {
-            double[] cr = new double[PR * PC], ci = new double[PR * PC];
+            double[] cr = bufE, ci = bufF;
+            java.util.Arrays.fill(cr, 0); java.util.Arrays.fill(ci, 0);
             for (int i = 0; i < PR * PC; i++) {
                 // P = F1 * conj(F2),  F1 = 직전, F2 = 지금
                 double xr = pre[i] * re[i] + pim[i] * im[i];
@@ -454,7 +461,7 @@ public final class StairsVision {
             }
         }
         pre = re; pim = im;
-        prevReg = reg;
+        prevReg = null;
         // 칸끼리 맞추기
         if (pblocks != null && !pblocks.isEmpty() && blocks.size() >= 2) {
             double priorX, priorY;

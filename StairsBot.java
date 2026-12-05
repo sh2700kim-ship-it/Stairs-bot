@@ -181,9 +181,14 @@ public final class StairsBot {
         double dtf = Double.isNaN(tPrevFrame) ? 0 : now - tPrevFrame;
         tPrevFrame = now;
         dts[dtsN % 6] = dtf; dtsN++;
-        if (dtf > 0.1 && steps > 0) {
+        // 폰은 화면을 PC 보다 드물게 받음 → '늦게 받음' 기준을 평소 간격에 맞춤
+        double[] dd = dts.clone();
+        java.util.Arrays.sort(dd, 0, Math.min(6, dtsN));
+        double medDt = dtsN >= 6 ? dd[3] : 0.03;
+        double gapThr = Math.max(0.1, 2.5 * medDt);
+        if (dtf > gapThr && steps > 0) {
             waitSync = steps;
-            if (dtf > 0.2) log.log(String.format("화면을 %.2f초 늦게 받음 → 위치 다시 맞춘 뒤 계속", dtf));
+            if (dtf > 2 * gapThr) log.log(String.format("화면을 %.2f초 늦게 받음 → 위치 다시 맞춘 뒤 계속", dtf));
         }
         if (!inGame(px, pw, ph) && now < bonusUntil) {
             kind = "보너스 게임 중";
@@ -326,9 +331,9 @@ public final class StairsBot {
         for (int i = 0; i < Math.min(6, dtsN); i++) maxDts = Math.max(maxDts, dts[i]);
         double[] c0 = null;
         if (steps > 0 && qlen == 0 && fineStill >= 3 && now - tTap > 0.25 && scoreStill >= 3) c0 = nearestTo(V.blocks, fx, fy);
-        boolean fast = c0 != null && c0[0] <= 6 && maxDts < 0.045;
+        boolean fast = c0 != null && c0[0] <= 6 && maxDts < Math.max(0.045, 1.5 * medDt);
         boolean done = scoreNow >= 0 && scoreNow == steps;
-        if (done && steps > 0 && qlen == 0 && fineStill >= 2 && now - tTap > 0.12 && maxDts < 0.06) {
+        if (done && steps > 0 && qlen == 0 && fineStill >= 2 && now - tTap > 0.12 && maxDts < Math.max(0.06, 1.8 * medDt)) {
             if (c0 == null) c0 = nearestTo(V.blocks, fx, fy);
             if (c0 != null && c0[0] <= 6) fast = true;
         }
