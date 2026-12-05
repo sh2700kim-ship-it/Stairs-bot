@@ -92,6 +92,50 @@ public class BotService extends Service {
         bonusThread.start();
     }
 
+    // 판 끝 직전 장면 저장 (원인 분석용): 최근 90장을 절반 크기로 들고 있다가 판이 끝나면 jpg 로 저장
+    private static final int RING = 90;
+    private int[][] ring = null;
+    private String[] ringTxt = new String[RING];
+    private int ringI = 0, ringN = 0, gameNo = 0;
+
+    private void ringPut(StairsBot b, double now) {
+        int hw = pw / 2, hh = ph / 2;
+        if (ring == null) ring = new int[RING][hw * hh];
+        int[] d = ring[ringI];
+        for (int y = 0; y < hh; y++)
+            for (int x = 0; x < hw; x++) d[y * hw + x] = px[(2 * y) * pw + 2 * x] | 0xFF000000;
+        ringTxt[ringI] = String.format(java.util.Locale.US, "%.3f 칸%d 점수%d 줄%d %s", now, b.steps, b.scoreNow, touch.qlen(), b.kind);
+        ringI = (ringI + 1) % RING;
+        ringN = Math.min(RING, ringN + 1);
+    }
+
+    private void ringSave(int steps) {
+        if (ring == null || ringN == 0) return;
+        final int hw = pw / 2, hh = ph / 2, n = ringN, start = (ringI - ringN + RING) % RING;
+        final int[][] copy = new int[n][];
+        final String[] txt = new String[n];
+        for (int k = 0; k < n; k++) { copy[k] = ring[(start + k) % RING].clone(); txt[k] = ringTxt[(start + k) % RING]; }
+        gameNo++;
+        final String name = new java.text.SimpleDateFormat("MMdd_HHmmss", java.util.Locale.US).format(new java.util.Date()) + "_" + steps + "칸";
+        ringN = 0;
+        new Thread(() -> {
+            try {
+                java.io.File dir = new java.io.File(getExternalFilesDir(null), "end_" + name);
+                if (!dir.mkdirs() && !dir.isDirectory()) return;
+                java.io.FileWriter w = new java.io.FileWriter(new java.io.File(dir, "frames.txt"));
+                for (int k = 0; k < n; k++) {
+                    android.graphics.Bitmap bm = android.graphics.Bitmap.createBitmap(copy[k], hw, hh, android.graphics.Bitmap.Config.ARGB_8888);
+                    java.io.FileOutputStream fo = new java.io.FileOutputStream(new java.io.File(dir, String.format(java.util.Locale.US, "%03d.jpg", k)));
+                    bm.compress(android.graphics.Bitmap.CompressFormat.JPEG, 80, fo);
+                    fo.close();
+                    bm.recycle();
+                    w.write(String.format(java.util.Locale.US, "%03d %s\n", k, txt[k]));
+                }
+                w.close();
+            } catch (Exception ignored) {}
+        }, "stairs-save").start();
+    }
+
     private java.io.Writer logW = null;
     private long logFlushT = 0;
 
@@ -277,8 +321,10 @@ public class BotService extends Service {
         msOcr = 0.9 * msOcr + 0.1 * (tB - tA) / 1e6;
         msStep = 0.9 * msStep + 0.1 * (tC - tB) / 1e6;
         if (b.kind.startsWith("게임 화면 아님")) clearTaps();
+        if (!b.kind.startsWith("게임 화면 아님") || b.ended != null) ringPut(b, now);
         if (b.ended != null) {
             int n = b.ended;
+            ringSave(n);
             b.ended = null;
             if (n > best) best = n;
             getSharedPreferences("stairs", MODE_PRIVATE).edit().putInt("best", best).apply();

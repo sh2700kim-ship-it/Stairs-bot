@@ -454,9 +454,10 @@ public final class StairsVision {
     // ── 카메라 이동량 (위상 상관 + 칸끼리 맞추기 + 기준 프레임)
     private double[] prevReg = null, win = null;
     private int regW, regH;
-    private static final int PR = 128, PC = 64;
+    public static int DS = 8;                       // 카메라 위상상관 축소 배율 (8 또는 4)
+    private int PR = 128, PC = 64;
+    private Fft fr = new Fft(128), fc = new Fft(64);
     private double[] reg0, bufA, bufB, bufC, bufD, bufE, bufF;   // 1/4 크기로 계산 (대략값만 쓰고 칸끼리 맞추기로 정확히 바로잡음)
-    private final Fft fr = new Fft(PR), fc = new Fft(PC);
     private double[] pre, pim;      // 직전 프레임 스펙트럼
     private List<double[]> pblocks = null, kblocks = null;
     private double[] pshift = {0, 0};
@@ -469,17 +470,19 @@ public final class StairsVision {
     private double[] shift() {
         if (resetFlow) { clearPrev(); resetFlow = false; }
         int a = (int) (0.10 * H), b = (int) (0.78 * H);
-        int rw = W / 8, rh = (b - a) / 8;
+        int rw = W / DS, rh = (b - a) / DS;
+        int npr = DS == 8 ? 128 : 256, npc = DS == 8 ? 64 : 128;
+        if (npr != PR) { PR = npr; PC = npc; fr = new Fft(PR); fc = new Fft(PC); bufA = null; pre = null; win = null; }
         if (reg0 == null || reg0.length != rw * rh) reg0 = new double[rw * rh];
         double[] reg = reg0;
         for (int y = 0; y < rh; y++)
             for (int x = 0; x < rw; x++) {
                 double sm = 0;
-                for (int yy = 0; yy < 8; yy++) {
-                    int o = (a + 8 * y + yy) * W + 8 * x;
-                    for (int xx = 0; xx < 8; xx++) sm += g[o + xx];
+                for (int yy = 0; yy < DS; yy++) {
+                    int o = (a + DS * y + yy) * W + DS * x;
+                    for (int xx = 0; xx < DS; xx++) sm += g[o + xx];
                 }
-                reg[y * rw + x] = sm / 64;
+                reg[y * rw + x] = sm / (DS * DS);
             }
         double sx = 0, sy = 0;
         boolean have = false;
@@ -525,7 +528,7 @@ public final class StairsVision {
             if (tx > PC / 2.0) tx -= PC;
             if (ty > PR / 2.0) ty -= PR;
             // OpenCV phaseCorrelate(prev, cur) 부호: 지금 프레임이 (dx,dy) 만큼 밀림
-            double dxp = -tx * 8, dyp = -ty * 8;
+            double dxp = -tx * DS, dyp = -ty * DS;
             if (resp > 0.1 && dyp > -1 && dyp < 70 && Math.abs(Math.abs(dxp) - dyp * DX / DY) < 2 + 0.3 * dyp) {
                 sx = dxp; sy = dyp; have = true;
             }
