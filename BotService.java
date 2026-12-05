@@ -1,0 +1,380 @@
+package com.stairsbot;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.Service;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.ServiceInfo;
+import android.graphics.Color;
+import android.graphics.PixelFormat;
+import android.hardware.display.DisplayManager;
+import android.hardware.display.VirtualDisplay;
+import android.media.Image;
+import android.media.ImageReader;
+import android.media.projection.MediaProjection;
+import android.media.projection.MediaProjectionManager;
+import android.os.Build;
+import android.os.Handler;
+import android.os.HandlerThread;
+import android.os.IBinder;
+import android.os.Looper;
+import android.os.SystemClock;
+import android.util.DisplayMetrics;
+import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.WindowManager;
+import android.widget.Button;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+
+import com.stairsbot.core.StairsBot;
+
+import java.nio.ByteBuffer;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+
+/** 화면 캡처 → 계단 봇 판단 → 접근성 탭. 다른 앱 위에 ▶/■, 솔로/대결, ✕ 버튼 */
+public class BotService extends Service {
+    static volatile boolean alive = false;
+
+    private MediaProjection projection;
+    private VirtualDisplay vd;
+    private ImageReader reader;
+    private HandlerThread worker;
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private WindowManager wm;
+    private LinearLayout overlay;
+    private TextView status;
+    private Button toggle;
+
+    private volatile boolean running = false;
+    private volatile boolean versus = false;
+    private volatile StairsBot bot = new StairsBot(false);
+    private int pw, ph, sw, sh;
+    private int[] px;
+    private byte[] buf;
+    private int frames = 0;
+    private long statT = 0;
+    private double fps = 0;
+    private String lastLog = "";
+    private int best = 0;
+
+    // 누르기 줄 (따로 도는 스레드가 순서대로 누름)
+    private final LinkedBlockingQueue<double[]> taps = new LinkedBlockingQueue<>();
+    private final AtomicInteger inFlight = new AtomicInteger(0);
+    private volatile double lastExec = -9;
+    private volatile boolean tapperOn = true;
+    private Thread tapper;
+
+    // 보너스 연타 (따로 도는 스레드: 손가락 10개로 동시에 짧게 탭을 계속)
+    private volatile boolean bonusOn = false;
+    private volatile float bonusX, bonusY;
+    private volatile int bonusTaps = 0;
+    private double lastBonusB = -9;
+    private Thread bonusThread;
+
+    private void startBonusThread() {
+        bonusThread = new Thread(() -> {
+            while (tapperOn) {
+                TouchService ts = TouchService.I;
+                if (!bonusOn || !running || ts == null) { sleep(20); continue; }
+                if (ts.busy()) { sleep(1); continue; }
+                ts.multiTap(bonusX, bonusY, 0.18f * sw, 10, 12);
+                bonusTaps += 10;
+                sleep(2);
+            }
+        }, "stairs-bonus");
+        bonusThread.start();
+    }
+
+    private java.io.Writer logW = null;
+    private long logFlushT = 0;
+
+    @Override public IBinder onBind(Intent i) { return null; }
+
+    private static double nowS() { return SystemClock.elapsedRealtimeNanos() / 1e9; }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        if (intent == null || projection != null) return START_NOT_STICKY;
+        startForegroundNow();
+        int code = intent.getIntExtra("code", 0);
+        Intent data = intent.getParcelableExtra("data");
+        MediaProjectionManager mpm = (MediaProjectionManager) getSystemService(Context.MEDIA_PROJECTION_SERVICE);
+        projection = mpm.getMediaProjection(code, data);
+        if (projection == null) { stopSelf(); return START_NOT_STICKY; }
+        worker = new HandlerThread("stairs");
+        worker.start();
+        Handler wh = new Handler(worker.getLooper());
+        projection.registerCallback(new MediaProjection.Callback() {
+            @Override public void onStop() { main.post(BotService.this::stopSelf); }
+        }, main);
+
+        wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+        DisplayMetrics dm = new DisplayMetrics();
+        wm.getDefaultDisplay().getRealMetrics(dm);
+        sw = dm.widthPixels;
+        sh = dm.heightPixels;
+        // PC 봇의 작업 화면과 같은 폭 360 으로 받음
+        pw = 360;
+        ph = Math.round(sh * (float) pw / sw);
+        px = new int[pw * ph];
+        reader = ImageReader.newInstance(pw, ph, PixelFormat.RGBA_8888, 3);
+        vd = projection.createVirtualDisplay("stairsbot", pw, ph, dm.densityDpi,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader.getSurface(), null, wh);
+        reader.setOnImageAvailableListener(r -> onFrame(), wh);
+        SharedPreferences sp = getSharedPreferences("stairs", MODE_PRIVATE);
+        StairsBot.startFacing = sp.getInt("startFacing", -1);
+        best = sp.getInt("best", 0);
+        startTapper();
+        startBonusThread();
+        showOverlay();
+        alive = true;
+        return START_NOT_STICKY;
+    }
+
+    private void startForegroundNow() {
+        NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+        nm.createNotificationChannel(new NotificationChannel("stairs", "계단 봇", NotificationManager.IMPORTANCE_LOW));
+        Notification n = new Notification.Builder(this, "stairs")
+                .setContentTitle("계단 봇 실행 중")
+                .setContentText("화면 왼쪽 위 ▶ 버튼으로 시작/정지")
+                .setSmallIcon(android.R.drawable.ic_media_play)
+                .build();
+        if (Build.VERSION.SDK_INT >= 29) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);
+        else startForeground(1, n);
+    }
+
+    // ── 누르기 스레드 (PC 봇 tapper 와 같음: 누름 40ms, 간격 35ms, 방향전환 연타는 70ms 더)
+    private void startTapper() {
+        tapper = new Thread(() -> {
+            double[] last = null;
+            while (tapperOn) {
+                double[] t;
+                try { t = taps.poll(200, TimeUnit.MILLISECONDS); } catch (InterruptedException e) { break; }
+                if (t == null) continue;
+                try {
+                    TouchService ts = TouchService.I;
+                    if (ts == null || !running) continue;
+                    boolean same = last != null && last[0] == t[0];
+                    if (same) sleep(t[3] > 0 ? StairsBot.TURN_GAP_MS : 5);
+                    ts.tap((float) (t[0] * sw), (float) (t[1] * sh), (long) t[2]);
+                    long t0 = SystemClock.elapsedRealtime();
+                    sleep(5);
+                    while (ts.busy() && SystemClock.elapsedRealtime() - t0 < 600) sleep(2);
+                    lastExec = nowS();
+                    last = t;
+                    sleep(StairsBot.TAP_GAP_MS);
+                } finally {
+                    inFlight.decrementAndGet();
+                }
+            }
+        }, "stairs-tap");
+        tapper.start();
+    }
+
+    private static void sleep(long ms) {
+        try { Thread.sleep(ms); } catch (InterruptedException ignored) {}
+    }
+
+    private void clearTaps() {
+        double[] t;
+        while ((t = taps.poll()) != null) inFlight.decrementAndGet();
+    }
+
+    private final StairsBot.Touch touch = new StairsBot.Touch() {
+        @Override public void tap(double fx, double fy, int holdMs, boolean turn) {
+            inFlight.incrementAndGet();
+            taps.add(new double[]{fx, fy, holdMs, turn ? 1 : 0});
+        }
+        @Override public int qlen() { return Math.max(0, inFlight.get()); }
+        @Override public double lastExec() { return lastExec; }
+    };
+
+    /** 기록: 폰의 Android/data/com.stairsbot/files/stairs_*.txt (PC 의 pull_stairs_log.bat 로 가져감) */
+    private void writeLog(String s) {
+        try {
+            if (logW == null) {
+                java.io.File dir = getExternalFilesDir(null);
+                if (dir == null) return;
+                String name = new java.text.SimpleDateFormat("MMdd_HHmmss", java.util.Locale.US).format(new java.util.Date());
+                logW = new java.io.BufferedWriter(new java.io.FileWriter(new java.io.File(dir, "stairs_" + name + ".txt")), 1 << 16);
+            }
+            logW.write(String.format(java.util.Locale.US, "%.3f %s\n", nowS(), s));
+            long t = SystemClock.elapsedRealtime();
+            if (t - logFlushT > 1000) { logW.flush(); logFlushT = t; }
+        } catch (java.io.IOException e) {
+            logW = null;
+        }
+    }
+
+    // ── 매 프레임
+    private void onFrame() {
+        Image img;
+        try { img = reader.acquireLatestImage(); } catch (RuntimeException e) { return; }
+        if (img == null) return;
+        try {
+            Image.Plane p = img.getPlanes()[0];
+            ByteBuffer bb = p.getBuffer();
+            int rs = p.getRowStride(), ps = p.getPixelStride();
+            int need = bb.remaining();
+            if (buf == null || buf.length < need) buf = new byte[need];
+            bb.get(buf, 0, need);
+            for (int y = 0; y < ph; y++) {
+                int o = y * rs, q = y * pw;
+                for (int x = 0; x < pw; x++, o += ps)
+                    px[q + x] = ((buf[o] & 255) << 16) | ((buf[o + 1] & 255) << 8) | (buf[o + 2] & 255);
+            }
+        } finally {
+            img.close();
+        }
+        TouchService ts = TouchService.I;
+        if (!running || ts == null) {
+            updateStatus(ts == null ? "접근성 권한 필요" : "정지됨 (▶ 눌러 시작)");
+            return;
+        }
+        double now = nowS();
+        StairsBot b = bot;
+        // ── 보너스: 게임 오버 화면의 활성 B 버튼 누르기 → 보너스 화면이면 BONUS 버튼 연타
+        if (StairsBot.isBonus(px, pw, ph)) {
+            b.bonusUntil = now + 1.5;
+            clearTaps();
+            bonusX = 0.5f * sw; bonusY = 0.84f * sh;
+            bonusOn = true;
+            frames++;
+            long t = SystemClock.elapsedRealtime();
+            if (t - statT > 700) { statT = t; frames = 0; updateStatus("보너스 연타 중 (" + bonusTaps + "번)"); }
+            return;
+        }
+        if (bonusOn) { bonusOn = false; writeLog("보너스 연타 " + bonusTaps + "번"); }
+        if (b.kind.startsWith("게임 화면 아님") && now - lastBonusB > 2.0) {
+            double[] bp = StairsBot.findBonusB(px, pw, ph);
+            if (bp != null) {
+                lastBonusB = now;
+                clearTaps();
+                ts.tap((float) (bp[0] * sw / pw), (float) (bp[1] * sh / ph), 60);
+                writeLog("보너스 B 버튼 누름");
+                lastLog = "보너스 B 버튼 누름";
+                return;
+            }
+        }
+        b.scoreNow = com.stairsbot.core.ScoreOcr.read(px, pw, ph);
+        int before = b.steps;
+        try {
+            b.step(px, pw, ph, now, touch);
+        } catch (RuntimeException e) {
+            writeLog("오류 " + e);
+            b.reset();
+        }
+        if (b.kind.startsWith("게임 화면 아님")) clearTaps();
+        if (b.ended != null) {
+            int n = b.ended;
+            b.ended = null;
+            if (n > best) best = n;
+            getSharedPreferences("stairs", MODE_PRIVATE).edit().putInt("best", best).apply();
+        }
+        if (b.startFacingChanged) {
+            b.startFacingChanged = false;
+            getSharedPreferences("stairs", MODE_PRIVATE).edit().putInt("startFacing", StairsBot.startFacing).apply();
+        }
+        if (b.steps != before) writeLog("칸 " + b.steps + " 점수 " + b.scoreNow + " " + b.kind);
+        frames++;
+        long t = SystemClock.elapsedRealtime();
+        if (t - statT > 700) {
+            fps = frames * 1000.0 / Math.max(1, t - statT);
+            frames = 0; statT = t;
+            updateStatus(String.format(java.util.Locale.KOREA, "%.0ffps %s %d칸 (최고 %d) | %s | %s",
+                    fps, versus ? "대결" : "솔로", b.steps, best, b.kind, lastLog));
+        }
+    }
+
+    private void updateStatus(String s) {
+        main.post(() -> { if (status != null) status.setText(s); });
+    }
+
+    private StairsBot newBot() {
+        StairsBot b = new StairsBot(versus);
+        b.log = s -> { lastLog = s; writeLog(s); };
+        return b;
+    }
+
+    // ── 다른 앱 위 버튼 (화면 맨 위)
+    private void showOverlay() {
+        overlay = new LinearLayout(this);
+        overlay.setOrientation(LinearLayout.HORIZONTAL);
+        overlay.setBackgroundColor(0x99000000);
+        overlay.setPadding(8, 4, 8, 4);
+        toggle = new Button(this);
+        toggle.setText("▶");
+        toggle.setOnClickListener(v -> {
+            running = !running;
+            toggle.setText(running ? "■" : "▶");
+            clearTaps();
+            if (running) bot = newBot();
+        });
+        Button mode = new Button(this);
+        mode.setText("솔로");
+        mode.setOnClickListener(v -> {
+            versus = !versus;
+            mode.setText(versus ? "대결" : "솔로");
+            clearTaps();
+            bot = newBot();
+        });
+        Button close = new Button(this);
+        close.setText("✕");
+        close.setOnClickListener(v -> stopSelf());
+        status = new TextView(this);
+        status.setTextColor(Color.WHITE);
+        status.setTextSize(11);
+        status.setPadding(12, 0, 12, 0);
+        status.setMaxWidth((int) (sw * 0.55));
+        status.setText("정지됨 (▶ 눌러 시작)");
+        overlay.addView(toggle);
+        overlay.addView(mode);
+        overlay.addView(status);
+        overlay.addView(close);
+
+        final WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT);
+        lp.gravity = Gravity.TOP | Gravity.START;
+        lp.x = 10;
+        lp.y = 10;
+        // 글자 부분을 끌어서 위치 옮기기 (계단·버튼·점수를 가리지 않는 맨 위에 두세요)
+        status.setOnTouchListener(new View.OnTouchListener() {
+            float sx, sy; int ox, oy;
+            @Override public boolean onTouch(View v, MotionEvent e) {
+                if (e.getAction() == MotionEvent.ACTION_DOWN) { sx = e.getRawX(); sy = e.getRawY(); ox = lp.x; oy = lp.y; return true; }
+                if (e.getAction() == MotionEvent.ACTION_MOVE) {
+                    lp.x = ox + (int) (e.getRawX() - sx); lp.y = oy + (int) (e.getRawY() - sy);
+                    wm.updateViewLayout(overlay, lp);
+                    return true;
+                }
+                return false;
+            }
+        });
+        wm.addView(overlay, lp);
+    }
+
+    @Override
+    public void onDestroy() {
+        alive = false;
+        running = false;
+        tapperOn = false;
+        clearTaps();
+        try { if (logW != null) logW.close(); } catch (java.io.IOException ignored) {}
+        try { if (overlay != null) wm.removeView(overlay); } catch (RuntimeException ignored) {}
+        if (vd != null) vd.release();
+        if (reader != null) reader.close();
+        if (projection != null) projection.stop();
+        if (worker != null) worker.quitSafely();
+        super.onDestroy();
+    }
+}

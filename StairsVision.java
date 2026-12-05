@@ -1,0 +1,534 @@
+package com.stairsbot.core;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+
+/** 계단 찾기 + 카메라 이동량 (PC 봇 stair_track.py Vision 을 옮김).
+ *  폰에서 빠르게: 계단 모양 비교는 절반 크기로 훑고, 후보 자리만 원래 크기로 정확히 다시 계산 */
+public final class StairsVision {
+    public static final int WW = 360;
+    public static final double DX = 55, DY = 30;
+    public static final double FX = 0.497, FY = 0.640;
+    public static final double HIDE_DX = 60, HIDE_UP = 190, HIDE_DN = 40;
+    public static final double START_X = 0.46;
+    public static final double THR = 0.72;
+    static final int TH = StairsData.TH, TW = StairsData.TW;      // 28 x 53
+    static final int HTH = TH / 2, HTW = TW / 2;                   // 14 x 26 (절반)
+
+    public int W, H;
+    public float[] g;            // 흑백 H*W (작업 화면 폭 360)
+    public float[] r;            // 계단다움 H*W (-1 = 모름)
+    public final List<double[]> blocks = new ArrayList<>();     // {x, y, v}
+
+    // 계단 모양들
+    public final List<float[]> bank = new ArrayList<>();
+    private final List<float[]> bankH = new ArrayList<>();     // 절반 크기 (0 평균, 길이 1)
+    private final List<float[]> bankF = new ArrayList<>();     // 원래 크기 (0 평균, 길이 1)
+    public final List<Integer> used = new ArrayList<>();
+    public int nowI = 0;
+    public List<float[]> extra = new ArrayList<>();             // 이벤트 계단 모양 (분홍/금색)
+    private final List<float[]> extraH = new ArrayList<>(), extraF = new ArrayList<>();
+    private List<float[]> extraSrc = null;
+
+    public StairsVision(float[] T) {
+        bank.add(T.clone());
+        bankH.add(half(T));
+        bankF.add(norm(T.clone()));
+        used.add(0);
+    }
+
+    // ── 화면 → 흑백 360 폭 (면적 평균)
+    public void work(int[] px, int pw, int ph) {
+        W = WW;
+        H = (int) Math.round(ph * (double) WW / pw);
+        if (g == null || g.length != W * H) { g = new float[W * H]; r = new float[W * H]; }
+        float[] gy = new float[pw * ph];
+        for (int i = 0; i < pw * ph; i++) {
+            int c = px[i];
+            gy[i] = (((c >> 16) & 255) * 4899 + ((c >> 8) & 255) * 9617 + (c & 255) * 1868 + 8192) >> 14;
+        }
+        if (pw == W && ph == H) { System.arraycopy(gy, 0, g, 0, g.length); return; }
+        areaResize(gy, pw, ph, g, W, H);
+    }
+
+    static void areaResize(float[] src, int sw, int sh, float[] dst, int dw, int dh) {
+        double fx = (double) sw / dw, fy = (double) sh / dh;
+        float[] tmp = new float[dw * sh];
+        for (int y = 0; y < sh; y++) {
+            int o = y * sw;
+            for (int x = 0; x < dw; x++) {
+                double a = x * fx, b = a + fx, s = 0;
+                int i0 = (int) a, i1 = (int) Math.ceil(b);
+                for (int i = i0; i < i1 && i < sw; i++) {
+                    double w = Math.min(b, i + 1) - Math.max(a, i);
+                    if (w > 0) s += w * src[o + i];
+                }
+                tmp[y * dw + x] = (float) (s / fx);
+            }
+        }
+        for (int x = 0; x < dw; x++) {
+            for (int y = 0; y < dh; y++) {
+                double a = y * fy, b = a + fy, s = 0;
+                int i0 = (int) a, i1 = (int) Math.ceil(b);
+                for (int i = i0; i < i1 && i < sh; i++) {
+                    double w = Math.min(b, i + 1) - Math.max(a, i);
+                    if (w > 0) s += w * tmp[i * dw + x];
+                }
+                dst[y * dw + x] = (float) (s / fy);
+            }
+        }
+    }
+
+    static float[] norm(float[] t) {
+        double m = 0;
+        for (float v : t) m += v;
+        m /= t.length;
+        double ss = 0;
+        for (int i = 0; i < t.length; i++) { t[i] -= m; ss += t[i] * t[i]; }
+        double n = Math.sqrt(ss);
+        if (n > 0) for (int i = 0; i < t.length; i++) t[i] /= n;
+        return t;
+    }
+
+    /** 28x53 모양 → 절반 14x26 (앞 52열 2x2 평균), 0 평균·길이 1 */
+    static float[] half(float[] T) {
+        float[] h = new float[HTH * HTW];
+        for (int y = 0; y < HTH; y++)
+            for (int x = 0; x < HTW; x++) {
+                int a = (2 * y) * TW + 2 * x;
+                h[y * HTW + x] = 0.25f * (T[a] + T[a + 1] + T[a + TW] + T[a + TW + 1]);
+            }
+        return norm(h);
+    }
+
+    public void setExtra(List<float[]> ex) {
+        if (ex == extraSrc) return;
+        extraSrc = ex;
+        extra = ex;
+        extraH.clear(); extraF.clear();
+        for (float[] t : ex) { extraH.add(half(t)); extraF.add(norm(t.clone())); }
+    }
+
+    // ── 계단 찾기
+    private float[] g2, r2;
+    private double[] i1, i2;
+    private int W2, H2;
+    private int ya, yb;
+    public double shiftX, shiftY;
+
+    /** 반환: 카메라 이동량 {dx, dy} */
+    public double[] update() {
+        match();
+        return shift();
+    }
+
+    /** 계단 찾기만 다시 (모양을 새로 배운 직후) */
+    public void match() {
+        nowI++;
+        ya = (int) (0.08 * H);
+        yb = (int) (0.78 * H);
+        // 절반 크기 흑백 + 적분 영상
+        W2 = W / 2; H2 = H / 2;
+        if (g2 == null || g2.length != W2 * H2) { g2 = new float[W2 * H2]; r2 = new float[W2 * H2]; i1 = new double[(W2 + 1) * (H2 + 1)]; i2 = new double[(W2 + 1) * (H2 + 1)]; }
+        for (int y = 0; y < H2; y++)
+            for (int x = 0; x < W2; x++) {
+                int a = (2 * y) * W + 2 * x;
+                g2[y * W2 + x] = 0.25f * (g[a] + g[a + 1] + g[a + W] + g[a + W + 1]);
+            }
+        for (int y = 0; y < H2; y++) {
+            double s1 = 0, s2 = 0;
+            for (int x = 0; x < W2; x++) {
+                double v = g2[y * W2 + x];
+                s1 += v; s2 += v * v;
+                i1[(y + 1) * (W2 + 1) + x + 1] = i1[y * (W2 + 1) + x + 1] + s1;
+                i2[(y + 1) * (W2 + 1) + x + 1] = i2[y * (W2 + 1) + x + 1] + s2;
+            }
+        }
+        Arrays.fill(r2, -1f);
+        // 쓸 모양 고르기 (PC 와 같은 규칙: 오래 안 쓰인 모양은 건너뜀)
+        List<float[]> useH = new ArrayList<>(), useF = new ArrayList<>();
+        List<Integer> useIdx = new ArrayList<>();
+        for (int k = 0; k < extraH.size(); k++) { useH.add(extraH.get(k)); useF.add(extraF.get(k)); useIdx.add(-1); }
+        while (used.size() < bank.size()) used.add(0);
+        for (int i = 0; i < bank.size(); i++) {
+            if (i > 0 && nowI - used.get(i) > 150) continue;
+            if (i == 0 && bank.size() > 1 && nowI - used.get(0) > 150 && nowI % 30 != 0) continue;
+            useH.add(bankH.get(i)); useF.add(bankF.get(i)); useIdx.add(i);
+        }
+        int hya = ya / 2, hyb = yb / 2;
+        double[] tmax = new double[useH.size()];
+        Arrays.fill(tmax, -1);
+        final int n = HTH * HTW;
+        final int nT = useH.size();
+        final double[][] tmaxT = new double[NT][nT];
+        for (double[] tm : tmaxT) Arrays.fill(tm, -1);
+        final List<float[]> useHf = useH;
+        final int fya = hya, fyb = hyb;
+        Runnable[] jobs = new Runnable[NT];
+        for (int ti = 0; ti < NT; ti++) {
+            final int tid = ti;
+            jobs[ti] = () -> {
+                for (int hy = fya + tid; hy < fyb; hy += NT) nccRow(hy, useHf, tmaxT[tid], n);
+            };
+        }
+        runAll(jobs);
+        for (double[] tm : tmaxT) for (int k = 0; k < nT; k++) tmax[k] = Math.max(tmax[k], tm[k]);
+        for (int k = 0; k < useIdx.size(); k++) {
+            int bi = useIdx.get(k);
+            if (bi >= 0 && tmax[k] > THR) used.set(bi, nowI);
+        }
+        // 원래 크기로 펼치기 (가까운 절반 칸 값)
+        Arrays.fill(r, -1f);
+        for (int y = ya; y < yb; y++) {
+            int hy = y / 2;
+            if (hy >= H2) break;
+            for (int x = 0; x < W; x++) {
+                int hx = Math.min(W2 - 1, x / 2);
+                r[y * W + x] = r2[hy * W2 + hx];
+            }
+        }
+        // 후보(절반 크기 극대점)만 원래 크기로 정확히 다시 계산
+        blocks.clear();
+        List<double[]> cand = new ArrayList<>();
+        for (int hy = hya; hy < hyb; hy++)
+            for (int hx = 0; hx < W2; hx++) {
+                float v = r2[hy * W2 + hx];
+                if (v < THR - 0.17) continue;
+                boolean mx = true;
+                for (int yy = Math.max(0, hy - 4); yy <= Math.min(H2 - 1, hy + 4) && mx; yy++)
+                    for (int xx = Math.max(0, hx - 6); xx <= Math.min(W2 - 1, hx + 6); xx++)
+                        if (r2[yy * W2 + xx] > v) { mx = false; break; }
+                if (mx) cand.add(new double[]{hx, hy, v});
+            }
+        for (double[] c : cand) {
+            int cx = (int) c[0] * 2, cy = (int) c[1] * 2;
+            double bv = -1; int bx = cx, by = cy;
+            for (int y = cy - RF; y <= cy + RF; y++)
+                for (int x = cx - RF; x <= cx + RF; x++) {
+                    if (y < ya || y >= yb) continue;
+                    double v = fullNcc(x, y, useF);
+                    if (v <= -1) continue;
+                    r[y * W + x] = (float) v;
+                    if (v > bv) { bv = v; bx = x; by = y; }
+                }
+            if (bv > THR) blocks.add(new double[]{bx, by, bv});
+        }
+        // 가까운 극대점 정리 (PC: 15x25 범위 최댓값만)
+        blocks.sort((a, b) -> Double.compare(b[2], a[2]));
+        List<double[]> keep = new ArrayList<>();
+        for (double[] b : blocks) {
+            boolean ok = true;
+            for (double[] k : keep) if (Math.abs(k[0] - b[0]) <= 12 && Math.abs(k[1] - b[1]) <= 7) { ok = false; break; }
+            if (ok) keep.add(b);
+        }
+        blocks.clear();
+        blocks.addAll(keep);
+    }
+
+    public static int RF = 4;     // 후보 주변 정밀 계산 범위 (±px)
+    static final int NT = Math.max(1, Math.min(4, Runtime.getRuntime().availableProcessors()));
+    private static final java.util.concurrent.ExecutorService POOL = java.util.concurrent.Executors.newFixedThreadPool(NT, r -> {
+        Thread t = new Thread(r, "stairs-ncc");
+        t.setDaemon(true);
+        return t;
+    });
+
+    static void runAll(Runnable[] jobs) {
+        if (jobs.length == 1) { jobs[0].run(); return; }
+        java.util.List<java.util.concurrent.Future<?>> fs = new ArrayList<>();
+        for (int i = 1; i < jobs.length; i++) fs.add(POOL.submit(jobs[i]));
+        jobs[0].run();
+        for (java.util.concurrent.Future<?> f : fs) {
+            try { f.get(); } catch (Exception e) { throw new RuntimeException(e); }
+        }
+    }
+
+    private void nccRow(int hy, List<float[]> useH, double[] tmax, int n) {
+        int y0 = hy - HTH / 2;
+        if (y0 < 0 || y0 + HTH > H2) return;
+        final int W1 = W2 + 1;
+        for (int hx = HTW / 2; hx + HTW - HTW / 2 <= W2; hx++) {
+            int x0 = hx - HTW / 2;
+            double s1 = i1[(y0 + HTH) * W1 + x0 + HTW] - i1[y0 * W1 + x0 + HTW] - i1[(y0 + HTH) * W1 + x0] + i1[y0 * W1 + x0];
+            double s2 = i2[(y0 + HTH) * W1 + x0 + HTW] - i2[y0 * W1 + x0 + HTW] - i2[(y0 + HTH) * W1 + x0] + i2[y0 * W1 + x0];
+            double var = s2 - s1 * s1 / n;
+            if (var < 1e-3) continue;
+            double den = Math.sqrt(var);
+            float best = -1f;
+            for (int k = 0; k < useH.size(); k++) {
+                float[] t = useH.get(k);
+                float acc = 0;
+                for (int ty = 0; ty < HTH; ty++) {
+                    int go = (y0 + ty) * W2 + x0, to = ty * HTW;
+                    for (int tx = 0; tx < HTW; tx++) acc += t[to + tx] * g2[go + tx];
+                }
+                float v = (float) (acc / den);
+                if (v > best) best = v;
+                if (v > tmax[k]) tmax[k] = v;
+            }
+            r2[hy * W2 + hx] = best;
+        }
+    }
+
+    /** 원래 크기 정규화 상관 (중심 x,y) */
+    double fullNcc(int cx, int cy, List<float[]> ts) {
+        int x0 = cx - TW / 2, y0 = cy - TH / 2;
+        if (x0 < 0 || y0 < 0 || x0 + TW > W || y0 + TH > H) return -2;
+        double s1 = 0, s2 = 0;
+        for (int ty = 0; ty < TH; ty++) {
+            int go = (y0 + ty) * W + x0;
+            for (int tx = 0; tx < TW; tx++) { double v = g[go + tx]; s1 += v; s2 += v * v; }
+        }
+        int n = TH * TW;
+        double var = s2 - s1 * s1 / n;
+        if (var < 1e-3) return -1;
+        double den = Math.sqrt(var), best = -1;
+        for (float[] t : ts) {
+            double acc = 0;
+            for (int ty = 0; ty < TH; ty++) {
+                int go = (y0 + ty) * W + x0, to = ty * TW;
+                for (int tx = 0; tx < TW; tx++) acc += t[to + tx] * g[go + tx];
+            }
+            best = Math.max(best, acc / den);
+        }
+        return best;
+    }
+
+    public double score(double x, double y) { return score(x, y, 4); }
+
+    public double score(double x, double y, int tol) {
+        int xi = (int) Math.round(x), yi = (int) Math.round(y);
+        if (xi < 0 || xi >= W || yi < 0 || yi >= H) return -1.0;
+        double best = -1e9;
+        for (int yy = Math.max(0, yi - tol); yy <= Math.min(H - 1, yi + tol); yy++)
+            for (int xx = Math.max(0, xi - tol); xx <= Math.min(W - 1, xi + tol); xx++)
+                best = Math.max(best, r[yy * W + xx]);
+        return best == -1e9 ? -1.0 : best;
+    }
+
+    /** 가장 가까운 계단 {거리, x, y} 또는 null */
+    public double[] near(double x, double y, double tol) {
+        double[] best = null;
+        for (double[] b : blocks) {
+            double d = Math.abs(b[0] - x) + Math.abs(b[1] - y);
+            if (d <= tol && (best == null || d < best[0])) best = new double[]{d, b[0], b[1]};
+        }
+        return best;
+    }
+
+    public float[] crop(double x, double y) {
+        int x0 = (int) Math.round(x - TW / 2.0), y0 = (int) Math.round(y - TH / 2.0);
+        if (x0 < 0 || y0 < 0 || x0 + TW > W || y0 + TH > H) return null;
+        float[] p = new float[TH * TW];
+        for (int ty = 0; ty < TH; ty++) System.arraycopy(g, (y0 + ty) * W + x0, p, ty * TW, TW);
+        return p;
+    }
+
+    static double std(float[] p) {
+        double m = 0, s = 0;
+        for (float v : p) m += v;
+        m /= p.length;
+        for (float v : p) s += (v - m) * (v - m);
+        return Math.sqrt(s / p.length);
+    }
+
+    static double ncc(float[] a, float[] b) {
+        if (a == null || b == null) return -1.0;
+        double ma = 0, mb = 0;
+        for (int i = 0; i < a.length; i++) { ma += a[i]; mb += b[i]; }
+        ma /= a.length; mb /= b.length;
+        double sab = 0, saa = 0, sbb = 0;
+        for (int i = 0; i < a.length; i++) {
+            double x = a[i] - ma, y = b[i] - mb;
+            sab += x * y; saa += x * x; sbb += y * y;
+        }
+        double d = Math.sqrt(saa * sbb);
+        return d > 1e-6 ? sab / d : -1.0;
+    }
+
+    /** (x,y) 칸 모양을 새로 등록 (이미 아는 모양이면 무시) */
+    public boolean addShape(double x, double y) {
+        float[] p = crop(x, y);
+        if (p == null || std(p) < 10) return false;
+        for (float[] t : bank) if (ncc(p, t) > 0.75 || maxShiftNcc(p, t) > 0.75) return false;
+        bank.add(p);
+        bankH.add(half(p));
+        bankF.add(norm(p.clone()));
+        while (used.size() < bank.size() - 1) used.add(0);
+        used.add(nowI);
+        if (bank.size() > 6) { bank.remove(1); bankH.remove(1); bankF.remove(1); used.remove(1); }
+        return true;
+    }
+
+    public void popShape(int idx) {
+        int i = idx < 0 ? bank.size() + idx : idx;
+        if (i <= 0 || i >= bank.size()) return;
+        bank.remove(i); bankH.remove(i); bankF.remove(i); used.remove(i);
+    }
+
+    /** PC 는 같은 크기 모양끼리 matchTemplate → 한 값. 그대로 ncc 로 충분 */
+    private static double maxShiftNcc(float[] a, float[] b) { return ncc(a, b); }
+
+    /** 화면 전체에서 마지막 모양과 비교한 값 (모양 배우기용, 절반 크기 근사) */
+    public double scoreWith(float[] t, double cx, double cy, int tol) {
+        List<float[]> one = new ArrayList<>();
+        one.add(norm(t.clone()));
+        double best = -1;
+        for (int y = (int) cy - tol; y <= cy + tol; y++)
+            for (int x = (int) cx - tol; x <= cx + tol; x++) best = Math.max(best, fullNcc(x, y, one));
+        return best;
+    }
+
+    // ── 카메라 이동량 (위상 상관 + 칸끼리 맞추기 + 기준 프레임)
+    private double[] prevReg = null, win = null;
+    private int regW, regH;
+    private static final int PR = 256, PC = 128;   // 1/4 크기로 계산 (대략값만 쓰고 칸끼리 맞추기로 정확히 바로잡음)
+    private final Fft fr = new Fft(PR), fc = new Fft(PC);
+    private double[] pre, pim;      // 직전 프레임 스펙트럼
+    private List<double[]> pblocks = null, kblocks = null;
+    private double[] pshift = {0, 0};
+    private double kaccX, kaccY, koutX, koutY;
+    public boolean resetFlow = false;
+
+    public void clearPrev() { prevReg = null; pre = null; pblocks = null; }
+    public void resetKey() { kblocks = null; }
+
+    private double[] shift() {
+        if (resetFlow) { clearPrev(); resetFlow = false; }
+        int a = (int) (0.10 * H), b = (int) (0.78 * H);
+        int rw = W / 4, rh = (b - a) / 4;
+        double[] reg = new double[rw * rh];
+        for (int y = 0; y < rh; y++)
+            for (int x = 0; x < rw; x++) {
+                double sm = 0;
+                for (int yy = 0; yy < 4; yy++) {
+                    int o = (a + 4 * y + yy) * W + 4 * x;
+                    sm += g[o] + g[o + 1] + g[o + 2] + g[o + 3];
+                }
+                reg[y * rw + x] = sm / 16;
+            }
+        double sx = 0, sy = 0;
+        boolean have = false;
+        if (win == null || regW != rw || regH != rh) {
+            regW = rw; regH = rh;
+            win = new double[rw * rh];
+            for (int y = 0; y < rh; y++)
+                for (int x = 0; x < rw; x++)
+                    win[y * rw + x] = (0.5 - 0.5 * Math.cos(2 * Math.PI * x / (rw - 1))) * (0.5 - 0.5 * Math.cos(2 * Math.PI * y / (rh - 1)));
+            pre = null;
+        }
+        double[] re = new double[PR * PC], im = new double[PR * PC];
+        for (int y = 0; y < rh && y < PR; y++)
+            for (int x = 0; x < rw && x < PC; x++) re[y * PC + x] = reg[y * rw + x] * win[y * rw + x];
+        Fft.fft2(re, im, PR, PC, fr, fc, false);
+        if (pre != null) {
+            double[] cr = new double[PR * PC], ci = new double[PR * PC];
+            for (int i = 0; i < PR * PC; i++) {
+                // P = F1 * conj(F2),  F1 = 직전, F2 = 지금
+                double xr = pre[i] * re[i] + pim[i] * im[i];
+                double xi = pim[i] * re[i] - pre[i] * im[i];
+                double m = Math.sqrt(xr * xr + xi * xi);
+                if (m > 1e-12) { cr[i] = xr / m; ci[i] = xi / m; }
+            }
+            Fft.fft2(cr, ci, PR, PC, fr, fc, true);
+            // fftshift 후 최댓값
+            int by = 0, bx = 0; double bv = -1e18;
+            for (int i = 0; i < PR * PC; i++) if (cr[i] > bv) { bv = cr[i]; by = i / PC; bx = i % PC; }
+            double sw = 0, wx = 0, wy = 0;
+            for (int dy = -2; dy <= 2; dy++)
+                for (int dx = -2; dx <= 2; dx++) {
+                    int yy = ((by + dy) % PR + PR) % PR, xx = ((bx + dx) % PC + PC) % PC;
+                    double v = cr[yy * PC + xx];
+                    sw += v; wx += v * (bx + dx); wy += v * (by + dy);
+                }
+            double resp = sw / (PR * PC);
+            double tx = sw != 0 ? wx / sw : bx, ty = sw != 0 ? wy / sw : by;
+            // 감싸기: 절반 넘으면 음수 이동
+            if (tx > PC / 2.0) tx -= PC;
+            if (ty > PR / 2.0) ty -= PR;
+            // OpenCV phaseCorrelate(prev, cur) 부호: 지금 프레임이 (dx,dy) 만큼 밀림
+            double dxp = -tx * 4, dyp = -ty * 4;
+            if (resp > 0.1 && dyp > -1 && dyp < 70 && Math.abs(Math.abs(dxp) - dyp * DX / DY) < 2 + 0.3 * dyp) {
+                sx = dxp; sy = dyp; have = true;
+            }
+        }
+        pre = re; pim = im;
+        prevReg = reg;
+        // 칸끼리 맞추기
+        if (pblocks != null && !pblocks.isEmpty() && blocks.size() >= 2) {
+            double priorX, priorY;
+            if (have) { priorX = sx; priorY = sy; }
+            else { priorX = pshift[0] * 0.7; priorY = pshift[1] * 0.7; }
+            double bestKey = 1e18; double bsx = 0, bsy = 0; boolean found = false;
+            int top = 0;
+            List<double[]> res = new ArrayList<>();
+            for (int sg = 1; sg >= -1; sg -= 2) {
+                for (int ti = 0; ti < 92; ti++) {
+                    double t = ti * 0.5, ssx = sg * t * DX / DY;
+                    int nh = 0; double err = 0;
+                    for (double[] p : pblocks) {
+                        double m = 1e9;
+                        for (double[] q : blocks) m = Math.min(m, Math.abs(p[0] + ssx - q[0]) + Math.abs(p[1] + t - q[1]));
+                        if (m < 6) { nh++; err += m; }
+                    }
+                    if (nh >= 2) { res.add(new double[]{nh, err / nh, ssx, t}); top = Math.max(top, nh); }
+                }
+            }
+            if (!res.isEmpty()) {
+                for (double[] c : res) {
+                    if (c[0] < top - 1 || c[0] < 2) continue;
+                    double key = Math.abs(c[3] - priorY) + 0.5 * c[1] + (c[0] == top ? 0 : 3);
+                    if (key < bestKey) { bestKey = key; bsx = c[2]; bsy = c[3]; found = true; }
+                }
+                if (found) { sx = bsx; sy = bsy; }
+            }
+        }
+        pshift = new double[]{sx, sy};
+        pblocks = new ArrayList<>(blocks);
+        // 기준 프레임과 직접 비교 (작은 오차가 쌓이지 않게)
+        if (kblocks == null || kblocks.size() < 3) {
+            kblocks = new ArrayList<>(blocks); kaccX = kaccY = koutX = koutY = 0;
+            shiftX = sx; shiftY = sy;
+            return new double[]{sx, sy};
+        }
+        double accX = kaccX + sx, accY = kaccY + sy;
+        double[] best = null; double[] bestK = null;
+        if (blocks.size() >= 3) {
+            int[] sgs = Math.abs(accX) < 3 ? new int[]{1, -1} : new int[]{accX > 0 ? 1 : -1};
+            for (int sg : sgs) {
+                for (double t = Math.max(0.0, accY - 6); t <= accY + 6.01; t += 0.25) {
+                    double ssx = sg * t * DX / DY;
+                    int nh = 0; double err = 0;
+                    for (double[] p : kblocks) {
+                        double m = 1e9;
+                        for (double[] q : blocks) m = Math.min(m, Math.abs(p[0] + ssx - q[0]) + Math.abs(p[1] + t - q[1]));
+                        if (m < 4) { nh++; err += m; }
+                    }
+                    if (nh >= 3) {
+                        double[] key = {-nh, err / nh + 0.02 * Math.abs(t - accY)};
+                        if (bestK == null || key[0] < bestK[0] || (key[0] == bestK[0] && key[1] < bestK[1])) {
+                            bestK = key; best = new double[]{ssx, t, nh};
+                        }
+                    }
+                }
+            }
+        }
+        int nkeep;
+        if (best != null) {
+            double incX = best[0] - koutX, incY = best[1] - koutY;
+            kaccX = koutX = best[0]; kaccY = koutY = best[1];
+            sx = incX; sy = incY;
+            nkeep = (int) best[2];
+        } else {
+            kaccX = koutX = accX; kaccY = koutY = accY;
+            nkeep = 0;
+        }
+        if (nkeep < Math.max(3, 0.5 * kblocks.size())) {
+            kblocks = new ArrayList<>(blocks); kaccX = kaccY = koutX = koutY = 0;
+        }
+        pshift = new double[]{sx, sy};
+        shiftX = sx; shiftY = sy;
+        return new double[]{sx, sy};
+    }
+}

@@ -1,0 +1,521 @@
+package com.stairsbot.core;
+
+import java.util.ArrayList;
+import java.util.List;
+
+/** 무한의 계단 자동 플레이 판단 (PC 봇 stairs_bot.py 솔로 최종판 / 대결판을 옮김).
+ *  화면(px, RGB) 을 받아 누를 버튼을 Touch 로 보냄. 누르기는 바깥(서비스)에서 순서대로 실행 */
+public final class StairsBot {
+    public interface Touch {
+        /** 화면 비율 좌표 (0~1) 의 버튼을 holdMs 동안 누르기 (줄에 넣기만) */
+        void tap(double fx, double fy, int holdMs, boolean turn);
+        /** 아직 안 누른(누르는 중 포함) 개수 */
+        int qlen();
+        /** 마지막으로 누르기가 끝난 시각 (초) */
+        double lastExec();
+    }
+
+    public interface Log { void log(String s); }
+
+    // 설정 (PC CFG)
+    public static final double TURN_BX = 0.165, TURN_BY = 0.835, CLIMB_BX = 0.835, CLIMB_BY = 0.835;
+    public static final int TAP_HOLD_MS = 40, TAP_GAP_MS = 35, TURN_GAP_MS = 70;
+    public static int startFacing = -1;          // 게임 시작 때 바라보는 방향 (저장값)
+
+    public final boolean versus;
+    final int queueMax;
+    final double evid, earlyStuck, lateStuck, lateBest, lateMargin, giveupStuck, giveupMargin;
+
+    public final StairsVision V;
+    public String kind = "";
+    public int steps = 0;
+    public int scoreNow = -1;
+    public Integer ended = null;
+    public Log log = s -> {};
+    public boolean startFacingChanged = false;
+    public double bonusUntil = -1;          // 보너스 화면인 동안 (바깥에서 설정)
+    private boolean afterBonus = false;
+
+    private final float[] gem = StairsData.gem(), gold = StairsData.gold();
+    private final List<float[]> exGem = new ArrayList<>(), exGold = new ArrayList<>(), exBoth = new ArrayList<>(), exNone = new ArrayList<>();
+
+    // 상태
+    private Double outSince = null;
+    private List<double[]> startSeen = new ArrayList<>();
+    private Integer forceFirst = null;
+    private final List<Integer> hist = new ArrayList<>();
+    public int facing;
+    private boolean started = false, firstConf = false;
+    private double[] endW = null;
+    private int syncSteps = -1, waitSync = -1;
+    private int fineStill = 0;
+    private double tLastTap = -9.0;
+    private final double[] cam = {0, 0};
+    private final List<double[]> wmap = new ArrayList<>();   // {wx, wy, t갱신, t처음}
+    private double tPrevFrame = Double.NaN, lastNow = Double.NaN;
+    private final double[] dts = new double[6];
+    private int dtsN = 0;
+    private float[] prevScoreImg = null;
+    private int scoreStill = 0;
+
+    public StairsBot(boolean versus) {
+        this.versus = versus;
+        V = new StairsVision(StairsData.block());
+        exGem.add(gem); exGold.add(gold); exBoth.add(gem); exBoth.add(gold);
+        if (versus) {
+            queueMax = 5; evid = 0.8; earlyStuck = 99; lateStuck = 1.0; lateBest = 0.5; lateMargin = 0.2; giveupStuck = 1.8; giveupMargin = 0.08;
+        } else {
+            queueMax = 8; evid = 0.7; earlyStuck = 0.25; lateStuck = 0.7; lateBest = 0.4; lateMargin = 0.15; giveupStuck = 1.4; giveupMargin = 0.05;
+        }
+        reset();
+    }
+
+    public void reset() {
+        startSeen = new ArrayList<>();
+        forceFirst = null;
+        hist.clear();
+        facing = startFacing;
+        steps = 0;
+        started = false;
+        firstConf = false;
+        endW = null;
+        syncSteps = -1;
+        waitSync = -1;
+        fineStill = 0;
+        tLastTap = -9.0;
+        cam[0] = cam[1] = 0;
+        wmap.clear();
+    }
+
+    /** 보너스(동전 먹기) 화면: 아래 가운데 큰 분홍 BONUS 버튼 (분홍 테두리 + 노란 글자) */
+    public static boolean isBonus(int[] px, int w, int h) {
+        int y0 = (int) (0.80 * h), y1 = (int) (0.89 * h), x0 = (int) (0.12 * w), x1 = (int) (0.88 * w);
+        int n = 0, pink = 0, yel = 0;
+        for (int y = y0; y < y1; y++)
+            for (int x = x0; x < x1; x++) {
+                int c = px[y * w + x];
+                int r = (c >> 16) & 255, g = (c >> 8) & 255, b = c & 255;
+                n++;
+                if (r > 220 && g < 160 && b > 170) pink++;
+                if (r > 220 && g > 190 && b < 130) yel++;
+            }
+        return n > 0 && pink > 0.12 * n && yel > 0.10 * n;
+    }
+
+    /** 게임 오버 화면의 보너스 'B' 버튼이 활성(분홍 줄무늬 + 노란 B)이면 중심 {x, y} (픽셀), 아니면 null */
+    public static double[] findBonusB(int[] px, int w, int h) {
+        int y0 = (int) (0.55 * h), y1 = (int) (0.80 * h), x0 = (int) (0.35 * w), x1 = (int) (0.80 * w);
+        java.util.List<int[]> pts = new java.util.ArrayList<>();
+        for (int y = y0; y < y1; y++)
+            for (int x = x0; x < x1; x++) {
+                int c = px[y * w + x];
+                int r = (c >> 16) & 255, g = (c >> 8) & 255, b = c & 255;
+                if (r > 220 && g > 80 && g < 190 && b > 180) pts.add(new int[]{x, y});
+            }
+        if (pts.size() < 0.004 * h * w) return null;
+        double[] xs = new double[pts.size()], ys = new double[pts.size()];
+        for (int i = 0; i < xs.length; i++) { xs[i] = pts.get(i)[0]; ys[i] = pts.get(i)[1]; }
+        double cx = pct(xs, 50), cy = pct(ys, 50);
+        double[] dx = new double[xs.length], dy = new double[xs.length];
+        for (int i = 0; i < xs.length; i++) { dx[i] = Math.abs(xs[i] - cx); dy[i] = Math.abs(ys[i] - cy); }
+        if (pct(dx, 90) > 0.12 * w || pct(dy, 90) > 0.06 * h) return null;
+        int by0 = (int) Math.max(0, cy - 0.04 * h), by1 = (int) Math.min(h, cy + 0.04 * h);
+        int bx0 = (int) Math.max(0, cx - 0.1 * w), bx1 = (int) Math.min(w, cx + 0.1 * w);
+        int n = 0, yel = 0;
+        for (int y = by0; y < by1; y++)
+            for (int x = bx0; x < bx1; x++) {
+                int c = px[y * w + x];
+                int r = (c >> 16) & 255, g = (c >> 8) & 255, b = c & 255;
+                n++;
+                if (r > 220 && g > 190 && b < 120) yel++;
+            }
+        if (n == 0 || yel < 0.02 * n) return null;
+        return new double[]{cx, cy};
+    }
+
+    private static double pct(double[] v, double p) {
+        double[] a = v.clone();
+        java.util.Arrays.sort(a);
+        double k = (a.length - 1) * p / 100.0;
+        int f = (int) Math.floor(k), c = (int) Math.ceil(k);
+        return f == c ? a[f] : a[f] + (a[c] - a[f]) * (k - f);
+    }
+
+    static boolean inGame(int[] px, int w, int h) {
+        int ok = 0;
+        double[][] xs = {{0.02, 0.20}, {0.80, 0.98}};
+        for (double[] xr : xs) {
+            int y0 = (int) (0.79 * h), y1 = (int) (0.88 * h), x0 = (int) (xr[0] * w), x1 = (int) (xr[1] * w);
+            int n = 0, cream = 0, red = 0;
+            for (int y = y0; y < y1; y++)
+                for (int x = x0; x < x1; x++) {
+                    int c = px[y * w + x];
+                    int r = (c >> 16) & 255, g = (c >> 8) & 255, b = c & 255;
+                    n++;
+                    if (r > 215 && g > 170 && b < 190 && r - b > 40) cream++;
+                    if (r > 170 && g < 90 && b < 90) red++;
+                }
+            if (n > 0 && cream > 0.3 * n && red > 0.1 * n) ok++;
+        }
+        return ok >= 1;
+    }
+
+    private static double[] nearestTo(List<double[]> blocks, double fx, double fy) {
+        double[] best = null;
+        for (double[] b : blocks) {
+            double d = Math.abs(b[0] - fx) + Math.abs(b[1] - fy);
+            if (best == null || d < best[0]) best = new double[]{d, b[0], b[1]};
+        }
+        return best;
+    }
+
+    private void press(Touch t, int d) {
+        boolean turn = d != facing;
+        if (t != null) t.tap(turn ? TURN_BX : CLIMB_BX, turn ? TURN_BY : CLIMB_BY, TAP_HOLD_MS, turn);
+        facing = d;
+    }
+
+    public void step(int[] px, int pw, int ph, double now, Touch touch) {
+        V.work(px, pw, ph);
+        int W = V.W, H = V.H;
+        double dtf = Double.isNaN(tPrevFrame) ? 0 : now - tPrevFrame;
+        tPrevFrame = now;
+        dts[dtsN % 6] = dtf; dtsN++;
+        if (dtf > 0.1 && steps > 0) {
+            waitSync = steps;
+            if (dtf > 0.2) log.log(String.format("화면을 %.2f초 늦게 받음 → 위치 다시 맞춘 뒤 계속", dtf));
+        }
+        if (!inGame(px, pw, ph) && now < bonusUntil) {
+            kind = "보너스 게임 중";
+            outSince = null;
+            V.clearPrev();
+            afterBonus = true;
+            return;
+        }
+        if (!inGame(px, pw, ph)) {
+            if (outSince == null) outSince = now;
+            kind = "게임 화면 아님";
+            if (steps > 0 && now - outSince > 1.0) {
+                if (steps <= 2 && firstConf) {
+                    startFacing = -startFacing;
+                    startFacingChanged = true;
+                    log.log("첫 칸에서 끝남 → 시작 방향을 " + (startFacing > 0 ? "오른쪽" : "왼쪽") + "으로 바꿈");
+                }
+                log.log("게임 끝 (" + steps + "칸)");
+                ended = steps;
+                reset();
+            }
+            V.clearPrev();
+            return;
+        }
+        outSince = null;
+        if (afterBonus) {
+            afterBonus = false;
+            if (started) {
+                syncSteps = -1;
+                waitSync = steps;
+                wmap.clear();
+                V.resetKey();
+                log.log("보너스 끝 → 위치 다시 맞춘 뒤 계속");
+            }
+        }
+        // 이벤트 계단(분홍 GEM / 금색 GOLD)
+        int tot = 0, pink = 0, yel = 0;
+        for (int y = 0; y < ph; y += 4)
+            for (int x = 0; x < pw; x += 4) {
+                int c = px[y * pw + x];
+                int r = (c >> 16) & 255, g = (c >> 8) & 255, b = c & 255;
+                tot++;
+                if (r > 200 && g < 130 && b > 120) pink++;
+                if (r > 200 && g > 140 && b < 90) yel++;
+            }
+        boolean pk = pink > 0.004 * tot, gd = yel > 0.02 * tot;
+        V.setExtra(pk && gd ? exBoth : pk ? exGem : gd ? exGold : exNone);
+        double[] sh = V.update();
+        double dx = sh[0], dy = sh[1];
+        cam[0] += dx;
+        cam[1] += dy;
+        // 카메라 오차 바로잡기: 또렷한 계단을 처음 본 자리(지도)와 맞춤
+        List<double[]> res = new ArrayList<>();
+        for (double[] b : V.blocks) {
+            if (b[2] < 0.85) continue;
+            double wx = b[0] - cam[0], wy = b[1] - cam[1];
+            for (double[] e : wmap)
+                if (Math.abs(e[0] - wx) + Math.abs(e[1] - wy) < 14 && now - e[3] > 0.15) { res.add(new double[]{wx - e[0], wy - e[1]}); break; }
+        }
+        if (res.size() >= 4) {
+            double rx = median(res, 0), ry = median(res, 1);
+            List<double[]> dev = new ArrayList<>();
+            for (double[] q : res) dev.add(new double[]{Math.abs(q[0] - rx) + Math.abs(q[1] - ry)});
+            double mad = median(dev, 0);
+            if (mad < 4 && Math.abs(rx) + Math.abs(ry) > 0.5) { cam[0] += 0.5 * rx; cam[1] += 0.5 * ry; }
+        }
+        for (double[] b : V.blocks) {
+            if (b[2] < 0.85) continue;
+            double wx = b[0] - cam[0], wy = b[1] - cam[1];
+            boolean hit = false;
+            for (double[] e : wmap) if (Math.abs(e[0] - wx) + Math.abs(e[1] - wy) < 16) { e[2] = now; hit = true; break; }
+            if (!hit) wmap.add(new double[]{wx, wy, now, now});
+        }
+        wmap.removeIf(e -> now - e[2] >= 6.0);
+        double dt = Math.min(0.1, Math.max(0.008, Double.isNaN(lastNow) ? 0.033 : now - lastNow));
+        lastNow = now;
+        double spd = (Math.abs(dx) + Math.abs(dy)) / dt;
+        fineStill = spd >= 20 ? 0 : fineStill + 1;
+        int qlen = touch != null ? touch.qlen() : 0;
+        double fx = StairsVision.FX * W, fy = StairsVision.FY * H;
+        // 점수 숫자 자리가 그대로인지
+        int sy0 = (int) (0.176 * H), sy1 = (int) (0.232 * H), sx0 = (int) (0.33 * W), sx1 = (int) (0.65 * W);
+        float[] sc = new float[(sy1 - sy0) * (sx1 - sx0)];
+        for (int y = sy0, i = 0; y < sy1; y++) for (int x = sx0; x < sx1; x++) sc[i++] = V.g[y * W + x];
+        if (prevScoreImg != null && prevScoreImg.length == sc.length) {
+            double m = 0;
+            for (int i = 0; i < sc.length; i++) m += Math.abs(sc[i] - prevScoreImg[i]);
+            scoreStill = m / sc.length < 4.0 ? scoreStill + 1 : 0;
+        } else scoreStill = 0;
+        prevScoreImg = sc;
+
+        // ── 출발
+        if (!started) {
+            double[] c = Plan.startCur(V);
+            boolean mid = false;
+            int sn = scoreNow;
+            if (c == null && sn <= 0) {
+                double sxs = StairsVision.START_X * W;
+                List<double[]> good = new ArrayList<>(), bad = new ArrayList<>();
+                for (int s_ = -1; s_ <= 1; s_ += 2) {
+                    double bx_ = sxs + s_ * StairsVision.DX, by_ = fy;
+                    double v_ = -9, up_ = -9;
+                    for (int ox = -4; ox <= 4; ox += 2) for (int oy = -4; oy <= 4; oy += 2) v_ = Math.max(v_, V.score(bx_ + ox, by_ + oy));
+                    for (int u = -1; u <= 1; u += 2) for (int ox = -4; ox <= 4; ox += 4) for (int oy = -4; oy <= 4; oy += 4)
+                        up_ = Math.max(up_, V.score(bx_ + u * StairsVision.DX + ox, by_ - StairsVision.DY + oy));
+                    if (v_ > 0.4 && up_ > 0.7) good.add(new double[]{s_});
+                    if (up_ < 0.3) bad.add(new double[]{s_});
+                }
+                if (good.size() == 1 && bad.size() == 1) {
+                    c = new double[]{sxs, fy + StairsVision.DY};
+                    forceFirst = (int) good.get(0)[0];
+                }
+            }
+            if (c == null && sn >= 1 && sn <= 9) {
+                double[] cc = nearestTo(V.blocks, fx, fy);
+                if (cc != null && cc[0] <= 6) { c = new double[]{cc[1], cc[2]}; mid = true; }
+            }
+            if (c == null) {
+                if (!startSeen.isEmpty() && now - startSeen.get(startSeen.size() - 1)[0] > 0.8) startSeen = new ArrayList<>();
+                kind = "시작 칸 찾는 중";
+                return;
+            }
+            if (!startSeen.isEmpty()) {
+                double[] l = startSeen.get(startSeen.size() - 1);
+                if (Math.abs(l[1] - c[0]) + Math.abs(l[2] - c[1]) > 4) startSeen = new ArrayList<>();
+            }
+            startSeen.add(new double[]{now, c[0], c[1]});
+            if (now - startSeen.get(0)[0] < 0.25) { kind = "시작 칸 확인 중"; return; }
+            log.log("게임 시작 칸 찾음");
+            started = true;
+            firstConf = true;
+            facing = startFacing;
+            endW = new double[]{c[0] - cam[0], c[1] - cam[1]};
+            if (mid) { steps = sn; syncSteps = sn; log.log("이미 " + sn + "칸 올라간 상태에서 출발"); }
+        }
+
+        // ── 위치 다시 맞추기
+        double tTap = Math.max(tLastTap, touch != null ? touch.lastExec() : -9.0);
+        double maxDts = 0;
+        for (int i = 0; i < Math.min(6, dtsN); i++) maxDts = Math.max(maxDts, dts[i]);
+        double[] c0 = null;
+        if (steps > 0 && qlen == 0 && fineStill >= 3 && now - tTap > 0.25 && scoreStill >= 3) c0 = nearestTo(V.blocks, fx, fy);
+        boolean fast = c0 != null && c0[0] <= 6 && maxDts < 0.045;
+        boolean done = scoreNow >= 0 && scoreNow == steps;
+        if (done && steps > 0 && qlen == 0 && fineStill >= 2 && now - tTap > 0.12 && maxDts < 0.06) {
+            if (c0 == null) c0 = nearestTo(V.blocks, fx, fy);
+            if (c0 != null && c0[0] <= 6) fast = true;
+        }
+        if (steps > 0 && qlen == 0 && (fineStill >= 3 || (fast && done)) && (fast || (now - tTap > 0.45 && scoreStill >= 6))) {
+            double[] c = c0 != null ? c0 : nearestTo(V.blocks, fx, fy);
+            boolean wait = false;
+            if (c != null && c[0] >= 8 && c[0] < 22 && now - tTap < 1.2) wait = true;
+            else if (!(c != null && c[0] < 22)) c = new double[]{0, fx, fy};
+            if (!wait) {
+                double nx = c[1] - cam[0], ny = c[2] - cam[1];
+                if (endW == null || Math.abs(nx - endW[0]) + Math.abs(ny - endW[1]) > 25) {
+                    if (endW != null) log.log(String.format("위치 다시 맞춤 (예상과 %.0fpx 차이)", Math.abs(nx - endW[0]) + Math.abs(ny - endW[1])));
+                }
+                endW = new double[]{nx, ny};
+                syncSteps = steps;
+                learnShapes(c[1], c[2]);
+                double cx_ = c[1], cy_ = c[2];
+                if (steps >= 3 && Plan.plan(V, cx_, cy_, 1, 4, 0.7, null, null, null).isEmpty()) {
+                    double n1 = V.score(cx_ + StairsVision.DX, cy_ - StairsVision.DY), n2 = V.score(cx_ - StairsVision.DX, cy_ - StairsVision.DY);
+                    if (Math.max(n1, n2) < StairsVision.THR) {
+                        double[] nt = Plan.newThemeStep(V, cx_, cy_);
+                        if (nt != null && V.addShape(nt[1], nt[2])) {
+                            V.match();
+                            log.log("다음 칸 색이 바뀜 → 새 모양 등록 (모양 " + V.bank.size() + "개)");
+                        }
+                    }
+                }
+            }
+        }
+        if (endW == null) { kind = "위치 찾는 중"; return; }
+        if (qlen >= queueMax) { kind = "누르는 중 (줄 " + qlen + ")"; return; }
+        double ex = endW[0] + cam[0], ey = endW[1] + cam[1];
+        double[] nb = V.near(ex, ey, 14);
+        boolean endClear = nb != null && nb[0] <= 6;
+        if (nb != null) { ex = nb[1]; ey = nb[2]; endW = new double[]{ex - cam[0], ey - cam[1]}; }
+        if (!(30 <= ex && ex <= W - 30 && 0.12 * H <= ey && ey <= 0.76 * H)) { kind = "줄 끝이 화면 밖 (줄 " + qlen + ")"; return; }
+        int need = queueMax - qlen;
+        // 캐릭터의 실제 화면 위치: 줄 끝에서 아직 안 올라간 칸만큼 되돌림 (카메라가 늦게 따라와 F 자리가 아닐 수 있음)
+        int doneN = (scoreNow >= 0 && steps - scoreNow >= 0 && steps - scoreNow <= hist.size()) ? scoreNow : Math.max(0, steps - qlen);
+        int kk = Math.max(0, Math.min(hist.size(), steps - doneN));
+        int hs = 0;
+        for (int i = hist.size() - kk; i < hist.size(); i++) hs += hist.get(i);
+        final double hx = ex - hs * StairsVision.DX, hy = ey + kk * StairsVision.DY;
+        List<Integer> fresh = Plan.plan(V, ex, ey, need, 4, steps == 0 ? 0.55 : evid, 0.6, new double[]{hx, hy}, 0.95);
+        if (fresh.isEmpty() && Math.abs(hx - fx) + Math.abs(hy - fy) > 8)
+            fresh = Plan.plan(V, ex, ey, need, 4, steps == 0 ? 0.55 : evid, 0.6, new double[]{fx, fy}, 0.95);
+        if (steps == 0 && forceFirst != null && (fresh.isEmpty() || fresh.get(0) != (int) forceFirst)) {
+            fresh = new ArrayList<>();
+            fresh.add(forceFirst);
+        }
+        if (steps > 0) forceFirst = null;
+        if (syncSteps != steps && steps > 0 && ((fresh.isEmpty() && qlen == 0) || (waitSync == steps && !endClear))) {
+            waitSync = steps;
+            kind = "다음 칸 가림 → 위치 맞추는 중";
+            return;
+        }
+        // 지도로 길 잇기
+        double x = endW[0], y = endW[1];
+        List<Integer> mpath = new ArrayList<>();
+        for (int k = 0; k < need; k++) {
+            List<Integer> hit = new ArrayList<>();
+            for (int s_ = 1; s_ >= -1; s_ -= 2) {
+                for (double[] e : wmap)
+                    if (Math.abs(e[0] - (x + s_ * StairsVision.DX)) + Math.abs(e[1] - (y - StairsVision.DY)) < 18) { hit.add(s_); break; }
+            }
+            if (hit.size() != 1) break;
+            double ox = x - hit.get(0) * StairsVision.DX + cam[0], oy = y - StairsVision.DY + cam[1];
+            if (!(30 <= ox && ox <= W - 30 && 0.10 * H <= oy && oy <= 0.76 * H)) break;
+            mpath.add(hit.get(0));
+            x += hit.get(0) * StairsVision.DX;
+            y -= StairsVision.DY;
+        }
+        List<Integer> full = new ArrayList<>();
+        double px_ = ex, py_ = ey;
+        for (int i = 0; i < Math.max(fresh.size(), mpath.size()); i++) {
+            Integer a = fresh.size() > i ? fresh.get(i) : null, b = mpath.size() > i ? mpath.get(i) : null;
+            if (a != null && b != null && !a.equals(b)) break;
+            int d = a != null ? a : b;
+            px_ += d * StairsVision.DX;
+            py_ -= StairsVision.DY;
+            if (fresh.size() <= i) {
+                boolean hidden = (Math.abs(px_ - fx) < 45 && fy - 130 < py_ && py_ < fy + 40)
+                        || (Math.abs(px_ - hx) < 45 && hy - 130 < py_ && py_ < hy + 40);
+                if (!hidden && V.score(px_, py_) < 0.6) break;
+            }
+            full.add(d);
+        }
+        double tTap2 = Math.max(tLastTap, touch != null ? touch.lastExec() : -9.0);
+        double stuck = now - tTap2;
+        double[] cf = nearestTo(V.blocks, fx, fy);
+        boolean early = done && stuck > earlyStuck && fineStill >= 2 && syncSteps == steps && cf != null && cf[0] <= 8;
+        if (full.isEmpty() && qlen == 0 && steps > 0 && ((stuck > lateStuck && fineStill >= 3) || early)) {
+            double[] c = nearestTo(V.blocks, fx, fy);
+            double bx = (c != null && c[0] <= 10) ? c[1] : fx, by = (c != null && c[0] <= 10) ? c[2] : fy;
+            double[] scd = new double[3];
+            for (int d = -1; d <= 1; d += 2) {
+                double a = V.score(bx + d * StairsVision.DX, by - StairsVision.DY);
+                double b = V.score(bx + 2 * d * StairsVision.DX, by - 2 * StairsVision.DY);
+                double cc = colorScore(px, pw, ph, bx + d * StairsVision.DX, by - StairsVision.DY, W);
+                scd[d + 1] = Math.max(a, 0) + 0.6 * Math.max(b, 0) + cc;
+            }
+            int best = scd[2] >= scd[0] ? 1 : -1;
+            double sb = scd[best + 1], margin = sb - scd[-best + 1];
+            boolean late = stuck > lateStuck && fineStill >= 3;
+            if ((late && sb > lateBest && margin > lateMargin) || (stuck > giveupStuck && margin > giveupMargin) || (!late && sb > 0.6 && margin > 0.3)) {
+                full.add(best);
+                endW = new double[]{bx - cam[0], by - cam[1]};
+                syncSteps = steps;
+                log.log(String.format("다음 칸이 잘 안 보여 느슨하게 판단 → %s (%.1f초 막힘)", best > 0 ? "→" : "←", stuck));
+            }
+        }
+        if (full.isEmpty()) { kind = qlen == 0 ? "다음 칸 안 보임" : "누르는 중 (줄 " + qlen + ")"; return; }
+        tLastTap = now;
+        int sum = 0;
+        StringBuilder ar = new StringBuilder();
+        for (int d : full) {
+            press(touch, d);
+            hist.add(d);
+            steps++;
+            sum += d;
+            ar.append(d > 0 ? "→" : "←");
+        }
+        endW = new double[]{endW[0] + sum * StairsVision.DX, endW[1] - full.size() * StairsVision.DY};
+        if (steps > 2) firstConf = false;
+        kind = ar + " (줄 " + (qlen + full.size()) + ", 누적 " + steps + ")";
+    }
+
+    static double colorScore(int[] px, int pw, int ph, double x, double y, int W) {
+        double k = pw / (double) W;
+        int x0 = (int) ((x - 13) * k), x1 = (int) ((x + 13) * k);
+        int y0 = (int) ((y - 6) * k), y1 = (int) ((y + 6) * k);
+        if (x0 < 0 || y0 < 0 || x1 > pw || y1 > ph) return 0.0;
+        int n = 0, br = 0;
+        for (int yy = y0; yy < y1; yy++)
+            for (int xx = x0; xx < x1; xx++) {
+                int c = px[yy * pw + xx];
+                int m = Math.max((c >> 16) & 255, Math.max((c >> 8) & 255, c & 255));
+                n++;
+                if (m > 170) br++;
+            }
+        if (n == 0) return 0.0;
+        int ra = Math.max(0, y0 - (int) (10 * k));
+        int n2 = 0, br2 = 0;
+        for (int yy = ra; yy < y0; yy++)
+            for (int xx = x0; xx < x1; xx++) {
+                int c = px[yy * pw + xx];
+                int m = Math.max((c >> 16) & 255, Math.max((c >> 8) & 255, c & 255));
+                n2++;
+                if (m > 170) br2++;
+            }
+        double bright = br / (double) n, above = n2 > 0 ? br2 / (double) n2 : 0.0;
+        return Math.max(0.0, Math.min(0.5, 0.5 * (bright - 0.6 * above)));
+    }
+
+    /** 계단 색/무늬가 바뀌면 새 모양 등록: 방금 밟고 온 칸 → 안 되면 지금 칸 */
+    private void learnShapes(double cx, double cy) {
+        if (steps < 3 || hist.isEmpty()) return;
+        boolean stuck = Plan.plan(V, cx, cy, 1, 4, 0.7, null, null, null).isEmpty();
+        List<double[]> spots = new ArrayList<>();
+        spots.add(new double[]{cx - hist.get(hist.size() - 1) * StairsVision.DX, cy + StairsVision.DY});
+        if (stuck) spots.add(new double[]{cx, cy});
+        for (double[] q : spots) {
+            if (V.score(q[0], q[1], 4) < StairsVision.THR && V.addShape(q[0], q[1])) {
+                V.match();
+                float[] t = V.bank.get(V.bank.size() - 1);
+                double[] best = null;
+                for (int kk = 1; kk < 5; kk++)
+                    for (int sx = -kk; sx <= kk; sx += 2) {
+                        double x = q[0] + sx * StairsVision.DX, y = q[1] - kk * StairsVision.DY;
+                        double v = V.scoreWith(t, x, y, 3);
+                        if (v > 0.4 && (best == null || v + 0.05 * kk > best[0])) best = new double[]{v + 0.05 * kk, x, y};
+                    }
+                if (best != null && V.addShape(best[1], best[2])) {
+                    if (q[0] == cx && q[1] == cy) V.popShape(-2);
+                    V.match();
+                }
+                log.log("계단 모양이 바뀜 → 새 모양 등록 (모양 " + V.bank.size() + "개)");
+                break;
+            }
+        }
+    }
+
+    private static double median(List<double[]> l, int idx) {
+        double[] v = new double[l.size()];
+        for (int i = 0; i < v.length; i++) v[i] = l.get(i)[idx];
+        java.util.Arrays.sort(v);
+        int n = v.length;
+        return n % 2 == 1 ? v[n / 2] : 0.5 * (v[n / 2 - 1] + v[n / 2]);
+    }
+}
