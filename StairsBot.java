@@ -28,6 +28,7 @@ public final class StairsBot {
 
     public final StairsVision V;
     public String kind = "";
+    public String dbg = "";               // 판단 내부 값 (기록용)
     public int steps = 0;
     public int scoreNow = -1;
     public Integer ended = null;
@@ -345,7 +346,8 @@ public final class StairsBot {
             if (!wait) {
                 double nx = c[1] - cam[0], ny = c[2] - cam[1];
                 if (endW == null || Math.abs(nx - endW[0]) + Math.abs(ny - endW[1]) > 25) {
-                    if (endW != null) log.log(String.format("위치 다시 맞춤 (예상과 %.0fpx 차이)", Math.abs(nx - endW[0]) + Math.abs(ny - endW[1])));
+                    if (endW != null) log.log(String.format(java.util.Locale.US, "위치 다시 맞춤 (예상과 %.0fpx 차이, 예상 화면(%.0f,%.0f) → 캐릭 칸(%.0f,%.0f), 칸%d 점수%d)",
+                            Math.abs(nx - endW[0]) + Math.abs(ny - endW[1]), endW[0] + cam[0], endW[1] + cam[1], c[1], c[2], steps, scoreNow));
                 }
                 endW = new double[]{nx, ny};
                 syncSteps = steps;
@@ -421,6 +423,8 @@ public final class StairsBot {
             }
             full.add(d);
         }
+        dbg = String.format(java.util.Locale.US, "end(%.0f,%.0f) cam(%.0f,%.0f) 캐릭(%.0f,%.0f) 화면길%s 지도길%s 계단%d 정지%d",
+                ex, ey, cam[0], cam[1], hx, hy, arrStr(fresh), arrStr(mpath), V.blocks.size(), fineStill);
         double tTap2 = Math.max(tLastTap, touch != null ? touch.lastExec() : -9.0);
         double stuck = now - tTap2;
         double[] cf = nearestTo(V.blocks, fx, fy);
@@ -459,6 +463,12 @@ public final class StairsBot {
         endW = new double[]{endW[0] + sum * StairsVision.DX, endW[1] - full.size() * StairsVision.DY};
         if (steps > 2) firstConf = false;
         kind = ar + " (줄 " + (qlen + full.size()) + ", 누적 " + steps + ")";
+    }
+
+    private static String arrStr(List<Integer> l) {
+        StringBuilder b = new StringBuilder("[");
+        for (int d : l) b.append(d > 0 ? "R" : "L");
+        return b.append("]").toString();
     }
 
     static double colorScore(int[] px, int pw, int ph, double x, double y, int W) {

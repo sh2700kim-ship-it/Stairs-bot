@@ -54,6 +54,7 @@ public class BotService extends Service {
 
     private volatile boolean running = false;
     private volatile boolean versus = false;
+    private volatile boolean observe = false;   // 관찰 모드: 누르지 않고 화면만 저장 (PC 봇과 비교용)
     private volatile StairsBot bot = new StairsBot(false);
     private int pw, ph, sw, sh, cw, ch;
     private int[] px;
@@ -104,7 +105,7 @@ public class BotService extends Service {
         int[] d = ring[ringI];
         for (int y = 0; y < hh; y++)
             for (int x = 0; x < hw; x++) d[y * hw + x] = px[(2 * y) * pw + 2 * x] | 0xFF000000;
-        ringTxt[ringI] = String.format(java.util.Locale.US, "%.3f 칸%d 점수%d 줄%d %s", now, b.steps, b.scoreNow, touch.qlen(), b.kind);
+        ringTxt[ringI] = String.format(java.util.Locale.US, "%.3f 칸%d 점수%d 줄%d %s | %s", now, b.steps, b.scoreNow, touch.qlen(), b.kind, b.dbg);
         ringI = (ringI + 1) % RING;
         ringN = Math.min(RING, ringN + 1);
     }
@@ -137,6 +138,48 @@ public class BotService extends Service {
                 writeLog("장면 저장 실패: " + e);
             }
         }, "stairs-save").start();
+    }
+
+    // ── 관찰 모드: 모든 화면을 원래 크기(360 폭) jpg 로 저장 + 점수 (최대 3000장)
+    private java.io.File obsDir = null;
+    private java.io.Writer obsW = null;
+    private int obsN = 0;
+    private final java.util.concurrent.ExecutorService obsPool = java.util.concurrent.Executors.newSingleThreadExecutor();
+    private final java.util.concurrent.atomic.AtomicInteger obsPending = new java.util.concurrent.atomic.AtomicInteger(0);
+
+    private void observeFrame(double now) {
+        try {
+            if (obsDir == null) {
+                String name = new java.text.SimpleDateFormat("MMdd_HHmmss", java.util.Locale.US).format(new java.util.Date());
+                obsDir = new java.io.File(getExternalFilesDir(null), "obs_" + name);
+                obsDir.mkdirs();
+                if (obsW != null) obsW.close();
+                obsW = new java.io.FileWriter(new java.io.File(obsDir, "frames.txt"));
+                obsN = 0;
+            }
+            int sc = com.stairsbot.core.ScoreOcr.read(px, pw, ph);
+            if (obsN >= 3000) { updateStatus("관찰 저장 끝 (3000장) — ✕ 후 기록 가져오기"); return; }
+            if (obsPending.get() > 3) return;              // 저장이 밀리면 이 장면은 건너뜀
+            final int k = obsN++;
+            final int[] copy = px.clone();
+            for (int i = 0; i < copy.length; i++) copy[i] |= 0xFF000000;
+            obsW.write(String.format(java.util.Locale.US, "%05d %.4f 점수%d%n", k, now, sc));
+            obsPending.incrementAndGet();
+            final java.io.File dir = obsDir;
+            obsPool.execute(() -> {
+                try {
+                    android.graphics.Bitmap bm = android.graphics.Bitmap.createBitmap(copy, pw, ph, android.graphics.Bitmap.Config.ARGB_8888);
+                    java.io.FileOutputStream fo = new java.io.FileOutputStream(new java.io.File(dir, String.format(java.util.Locale.US, "%05d.jpg", k)));
+                    bm.compress(android.graphics.Bitmap.CompressFormat.JPEG, 90, fo);
+                    fo.close();
+                    bm.recycle();
+                } catch (Exception ignored) {
+                } finally { obsPending.decrementAndGet(); }
+            });
+            if (k % 30 == 0) { obsW.flush(); updateStatus("관찰 중 (누르지 않음) " + k + "장 저장, 점수 " + sc); }
+        } catch (java.io.IOException e) {
+            updateStatus("관찰 저장 오류 " + e);
+        }
     }
 
     private java.io.Writer logW = null;
@@ -211,7 +254,8 @@ public class BotService extends Service {
                     TouchService ts = TouchService.I;
                     if (ts == null || !running) continue;
                     boolean same = last != null && last[0] == t[0];
-                    if (same) sleep(t[3] > 0 ? StairsBot.TURN_GAP_MS : 5);
+                    // PC 봇과 똑같은 간격: 같은 버튼이면 (방향전환 연타 0.07초 / 오르기 0.005초), 다른 버튼으로 옮기면 0.05초
+                    sleep(same ? (t[3] > 0 ? StairsBot.TURN_GAP_MS : 5) : 50);
                     ts.tap((float) (t[0] * sw), (float) (t[1] * sh), (long) t[2]);
                     long t0 = SystemClock.elapsedRealtime();
                     sleep(5);
@@ -293,6 +337,7 @@ public class BotService extends Service {
         }
         double now = nowS();
         StairsBot b = bot;
+        if (observe) { observeFrame(now); return; }
         // ── 보너스: 게임 오버 화면의 활성 B 버튼 누르기 → 보너스 화면이면 BONUS 버튼 연타
         if (StairsBot.isBonus(px, pw, ph)) {
             b.bonusUntil = now + 1.5;
@@ -382,10 +427,14 @@ public class BotService extends Service {
         Button mode = new Button(this);
         mode.setText("솔로");
         mode.setOnClickListener(v -> {
-            versus = !versus;
-            mode.setText(versus ? "대결" : "솔로");
+            // 솔로 → 대결 → 관찰 → 솔로
+            if (!versus && !observe) { versus = true; }
+            else if (versus) { versus = false; observe = true; }
+            else { observe = false; }
+            mode.setText(observe ? "관찰" : versus ? "대결" : "솔로");
             clearTaps();
             bot = newBot();
+            obsDir = null;
         });
         Button close = new Button(this);
         close.setText("✕");
@@ -432,6 +481,7 @@ public class BotService extends Service {
         tapperOn = false;
         clearTaps();
         try { if (logW != null) logW.close(); } catch (java.io.IOException ignored) {}
+        try { if (obsW != null) obsW.close(); } catch (java.io.IOException ignored) {}
         try { if (overlay != null) wm.removeView(overlay); } catch (RuntimeException ignored) {}
         if (vd != null) vd.release();
         if (reader != null) reader.close();
