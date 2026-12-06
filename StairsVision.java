@@ -456,6 +456,10 @@ public final class StairsVision {
     // ── 카메라 이동량 (위상 상관 + 칸끼리 맞추기 + 기준 프레임)
     private double[] prevReg = null, win = null;
     private int regW, regH;
+    public static boolean DBGS = System.getenv("DBGS") != null;
+    public static boolean MASK_CHAR = System.getenv("MASK") != null;
+    public static boolean PC_MEAN = System.getenv("PCMEAN") != null;
+    public static boolean MOT2D = System.getenv("NO2D") == null;
     public static int DS = 8;   // 8: 위상상관 1/8 크기 (v1.10 과 같음), 0: 밝기 줄무늬 비교(v1.11 시험, 폰에서 더 나빴음)
     public static int DS_OLD = 8;                       // 카메라 위상상관 축소 배율 (8 또는 4)
     private int PR = 128, PC = 64;
@@ -467,7 +471,30 @@ public final class StairsVision {
     private double kaccX, kaccY, koutX, koutY;
     public boolean resetFlow = false;
 
-    public void clearPrev() { prevReg = null; pre = null; pblocks = null; }
+    public void clearPrev() { prevReg = null; pre = null; pblocks = null; gPrev = null; }
+    public static boolean ALIAS_SAD = System.getenv("SAD") != null;
+    public static double SAD_RATIO = System.getenv("SADR") != null ? Double.parseDouble(System.getenv("SADR")) : 0.85;
+    public int aliasSad = 0;
+    private float[] gPrev = null;
+    /** 직전 화면을 (dx,dy) 만큼 민 것과 지금 화면의 평균 밝기 차 (캐릭터 자리는 뺌) */
+    private double sad(double dx, double dy) {
+        int idx = (int) Math.round(dx), idy = (int) Math.round(dy);
+        int y0 = (int) (0.12 * H), y1 = (int) (0.76 * H);
+        double cx = FX * W, cyT = FY * H - 170, cyB = FY * H + 35;
+        double s = 0; int n = 0;
+        for (int y = y0; y < y1; y += 3) {
+            int yp = y - idy;
+            if (yp < 0 || yp >= H) continue;
+            boolean rowChar = y > cyT && y < cyB;
+            for (int x = 2; x < W; x += 3) {
+                int xp = x - idx;
+                if (xp < 0 || xp >= W) continue;
+                if (rowChar && Math.abs(x - cx) < 75) continue;
+                s += Math.abs(g[y * W + x] - gPrev[yp * W + xp]); n++;
+            }
+        }
+        return n > 500 ? s / n : 1e9;
+    }
     public void resetKey() { kblocks = null; }
 
     private double[] pv, ph, pvPrev, phPrev;
@@ -552,14 +579,28 @@ public final class StairsVision {
                 for (int y = 0; y < rh; y++)
                     for (int x = 0; x < rw; x++)
                         win[y * rw + x] = (0.5 - 0.5 * Math.cos(2 * Math.PI * x / (rw - 1))) * (0.5 - 0.5 * Math.cos(2 * Math.PI * y / (rh - 1)));
+                if (MASK_CHAR) {
+                    // 캐릭터 자리(화면 가운데 아래)는 카메라와 따로 움직이므로 빼고 비교
+                    double cx = FX * W, cyTop = FY * H - 170, cyBot = FY * H + 35, hw = 75, edge = 24;
+                    for (int y = 0; y < rh; y++)
+                        for (int x = 0; x < rw; x++) {
+                            double X = DS * x + DS / 2.0, Y = a + DS * y + DS / 2.0;
+                            double ox = Math.max(0, Math.abs(X - cx) - hw), oy = Math.max(0, Math.max(cyTop - Y, Y - cyBot));
+                            double d = Math.max(ox, oy);
+                            double m = d >= edge ? 1 : 0.5 - 0.5 * Math.cos(Math.PI * d / edge);
+                            win[y * rw + x] *= m;
+                        }
+                }
                 pre = null;
             }
             if (bufA == null) { bufA = new double[PR * PC]; bufB = new double[PR * PC]; bufC = new double[PR * PC]; bufD = new double[PR * PC]; bufE = new double[PR * PC]; bufF = new double[PR * PC]; }
             double[] re = pre == bufA ? bufC : bufA, im = pre == bufA ? bufD : bufB;
             if (pre == null) { re = bufA; im = bufB; }
             java.util.Arrays.fill(re, 0); java.util.Arrays.fill(im, 0);
+            double mw = 0, sw0 = 0;
+            if (PC_MEAN) { for (int i = 0; i < rw * rh; i++) { mw += reg[i] * win[i]; sw0 += win[i]; } mw = sw0 > 0 ? mw / sw0 : 0; }
             for (int y = 0; y < rh && y < PR; y++)
-                for (int x = 0; x < rw && x < PC; x++) re[y * PC + x] = reg[y * rw + x] * win[y * rw + x];
+                for (int x = 0; x < rw && x < PC; x++) re[y * PC + x] = (reg[y * rw + x] - mw) * win[y * rw + x];
             Fft.fft2(re, im, PR, PC, fr, fc, false);
             if (pre != null) {
                 double[] cr = bufE, ci = bufF;
@@ -589,13 +630,15 @@ public final class StairsVision {
                 if (ty > PR / 2.0) ty -= PR;
                 // OpenCV phaseCorrelate(prev, cur) 부호: 지금 프레임이 (dx,dy) 만큼 밀림
                 double dxp = -tx * DS, dyp = -ty * DS;
-                if (resp > 0.1 && dyp > -1 && dyp < 70 && Math.abs(Math.abs(dxp) - dyp * DX / DY) < 2 + 0.3 * dyp) {
+                if (DBGS) System.err.printf(java.util.Locale.US, "PC resp=%.3f raw=(%.1f,%.1f)%n", resp, dxp, dyp);
+                if (resp > 0.1 && dyp > -1 && dyp < 70 && (MOT2D ? Math.abs(dxp) < 110 : Math.abs(Math.abs(dxp) - dyp * DX / DY) < 2 + 0.3 * dyp)) {
                     sx = dxp; sy = dyp; have = true;
                 }
             }
             pre = re; pim = im;
         }
         prevReg = null;
+        double pcx = sx, pcy = sy;
         // 칸끼리 맞추기
         if (pblocks != null && !pblocks.isEmpty() && blocks.size() >= 2) {
             double priorX, priorY;
@@ -604,7 +647,24 @@ public final class StairsVision {
             double bestKey = 1e18; double bsx = 0, bsy = 0; boolean found = false;
             int top = 0;
             List<double[]> res = new ArrayList<>();
-            for (int sg = 1; sg >= -1; sg -= 2) {
+            if (MOT2D) {
+                // 화면 이동은 대각선만이 아님 (카메라가 가로·세로 따로 따라감) → 계단 짝마다 이동 후보를 만들어 셈
+                java.util.HashSet<Long> seen = new java.util.HashSet<>();
+                for (double[] p0 : pblocks) for (double[] q0 : blocks) {
+                    double cx0 = q0[0] - p0[0], cy0 = q0[1] - p0[1];
+                    if (cy0 < -2 || cy0 > 48 || Math.abs(cx0) > 100) continue;
+                    long key0 = ((long) Math.round(cx0) + 1000) * 10000 + Math.round(cy0) + 1000;
+                    if (!seen.add(key0)) continue;
+                    int nh = 0; double ex = 0, ey = 0, err = 0;
+                    for (double[] p : pblocks) {
+                        double m = 1e9, rx = 0, ry = 0;
+                        for (double[] q : blocks) { double d = Math.abs(p[0] + cx0 - q[0]) + Math.abs(p[1] + cy0 - q[1]); if (d < m) { m = d; rx = q[0] - p[0] - cx0; ry = q[1] - p[1] - cy0; } }
+                        if (m < 6) { nh++; err += m; ex += rx; ey += ry; }
+                    }
+                    if (nh >= 2) { res.add(new double[]{nh, err / nh, cx0 + ex / nh, cy0 + ey / nh}); top = Math.max(top, nh); }
+                }
+            }
+            else for (int sg = 1; sg >= -1; sg -= 2) {
                 for (int ti = 0; ti < 92; ti++) {
                     double t = ti * 0.5, ssx = sg * t * DX / DY;
                     int nh = 0; double err = 0;
@@ -619,12 +679,35 @@ public final class StairsVision {
             if (!res.isEmpty()) {
                 for (double[] c : res) {
                     if (c[0] < top - 1 || c[0] < 2) continue;
-                    double key = Math.abs(c[3] - priorY) + 0.5 * c[1] + (c[0] == top ? 0 : 3);
+                    double key = Math.abs(c[3] - priorY) + (MOT2D ? 0.5 * Math.abs(c[2] - priorX) : 0) + 0.5 * c[1] + (c[0] == top ? 0 : 3);
                     if (key < bestKey) { bestKey = key; bsx = c[2]; bsy = c[3]; found = true; }
                 }
                 if (found) { sx = bsx; sy = bsy; }
             }
         }
+        // 한 칸 착각 막기: 직선 구간은 계단만으로는 '한 칸 더/덜' 움직인 것과 구분이 안 됨
+        // → 직전 화면 전체(배경·동전·꺾인 곳)와 직접 비교해 더 잘 맞는 쪽을 고름
+        if (ALIAS_SAD && gPrev != null && gPrev.length == g.length) {
+            double base = sad(sx, sy);
+            double bx2 = sx, by2 = sy, bv2 = base;
+            for (int k = -1; k <= 1; k += 2) for (int sg2 = -1; sg2 <= 1; sg2 += 2) {
+                double ty = sy + k * DY;
+                if (ty < -0.5 || ty > 46) continue;
+                double tx0 = sx + (sg2 > 0 ? k * DX : -k * DX);
+                for (double ex = -1.5; ex <= 1.51; ex += 1.5) for (double ey = -1; ey <= 1.01; ey += 1) {
+                    double v = sad(tx0 + ex, ty + ey);
+                    if (v < bv2) { bv2 = v; bx2 = tx0 + ex; by2 = ty + ey; }
+                }
+            }
+            if (bv2 < SAD_RATIO * base) {
+                if (DBGS) System.err.printf(java.util.Locale.US, "ALIAS (%.1f,%.1f)->(%.1f,%.1f) sad %.1f->%.1f%n", sx, sy, bx2, by2, base, bv2);
+                sx = bx2; sy = by2; aliasSad++;
+            }
+        }
+        if (gPrev == null || gPrev.length != g.length) gPrev = new float[g.length];
+        System.arraycopy(g, 0, gPrev, 0, g.length);
+        if (DBGS) { StringBuilder sb = new StringBuilder("BLK"); for (double[] bb : blocks) sb.append(String.format(java.util.Locale.US, " (%.0f,%.0f,%.2f)", bb[0], bb[1], bb[2])); System.err.println(sb); }
+        if (DBGS) System.err.printf(java.util.Locale.US, "SHIFT have=%b pc=(%.1f,%.1f) bm=(%.1f,%.1f) nb=%d pb=%d%n", have, have ? pcx : 0, have ? pcy : 0, sx, sy, blocks.size(), pblocks == null ? 0 : pblocks.size());
         pshift = new double[]{sx, sy};
         pblocks = new ArrayList<>(blocks);
         // 기준 프레임과 직접 비교 (작은 오차가 쌓이지 않게)
@@ -636,7 +719,24 @@ public final class StairsVision {
         double accX = kaccX + sx, accY = kaccY + sy;
         double[] best = null; double[] bestK = null;
         if (blocks.size() >= 3) {
-            int[] sgs = Math.abs(accX) < 3 ? new int[]{1, -1} : new int[]{accX > 0 ? 1 : -1};
+            if (MOT2D) {
+                for (double t = accY - 6; t <= accY + 6.01; t += 0.5)
+                    for (double ssx = accX - 6; ssx <= accX + 6.01; ssx += 0.5) {
+                        int nh = 0; double err = 0;
+                        for (double[] p : kblocks) {
+                            double m = 1e9;
+                            for (double[] q : blocks) m = Math.min(m, Math.abs(p[0] + ssx - q[0]) + Math.abs(p[1] + t - q[1]));
+                            if (m < 4) { nh++; err += m; }
+                        }
+                        if (nh >= 3) {
+                            double[] key = {-nh, err / nh + 0.02 * (Math.abs(t - accY) + Math.abs(ssx - accX))};
+                            if (bestK == null || key[0] < bestK[0] || (key[0] == bestK[0] && key[1] < bestK[1])) {
+                                bestK = key; best = new double[]{ssx, t, nh};
+                            }
+                        }
+                    }
+            }
+            int[] sgs = MOT2D ? new int[0] : Math.abs(accX) < 3 ? new int[]{1, -1} : new int[]{accX > 0 ? 1 : -1};
             for (int sg : sgs) {
                 for (double t = Math.max(0.0, accY - 6); t <= accY + 6.01; t += 0.25) {
                     double ssx = sg * t * DX / DY;
@@ -670,6 +770,7 @@ public final class StairsVision {
         }
         pshift = new double[]{sx, sy};
         shiftX = sx; shiftY = sy;
+        if (DBGS) System.err.printf(java.util.Locale.US, "OUT (%.1f,%.1f) nkeep=%d kb=%d%n", sx, sy, nkeep, kblocks.size());
         return new double[]{sx, sy};
     }
 }

@@ -259,6 +259,7 @@ public final class StairsBot {
             double mad = median(dev, 0);
             if (mad < 4 && Math.abs(rx) + Math.abs(ry) > 0.5) { cam[0] += 0.5 * rx; cam[1] += 0.5 * ry; }
         }
+        if (ALIAS_MAP) aliasFix(now);
         for (double[] b : V.blocks) {
             if (b[2] < 0.85) continue;
             double wx = b[0] - cam[0], wy = b[1] - cam[1];
@@ -470,6 +471,37 @@ public final class StairsBot {
         kind = ar + " (줄 " + (qlen + full.size()) + ", 누적 " + steps + ")";
     }
 
+    /** 카메라가 계단 한 칸만큼 통째로 밀렸는지(직선 구간에서 생기는 착각) 지도와 맞춰 보고 바로잡음 */
+    public int aliasFixes = 0;
+    public static boolean NOLEARN = System.getenv("NOLEARN") != null;
+    public static boolean ALIAS_MAP = System.getenv("ALIASMAP") != null;
+    public static boolean DBG_ALIAS = System.getenv("DBG_ALIAS") != null;
+    private void aliasFix(double now) {
+        if (wmap.size() < 6) return;
+        double[][] hyp = {{0, 0}, {StairsVision.DX, StairsVision.DY}, {-StairsVision.DX, -StairsVision.DY},
+                {-StairsVision.DX, StairsVision.DY}, {StairsVision.DX, -StairsVision.DY}};
+        int[] n = new int[hyp.length];
+        int tot = 0;
+        for (double[] b : V.blocks) {
+            if (b[2] < 0.85) continue;
+            tot++;
+            for (int h = 0; h < hyp.length; h++) {
+                double wx = b[0] - cam[0] - hyp[h][0], wy = b[1] - cam[1] - hyp[h][1];
+                for (double[] e : wmap)
+                    if (now - e[3] > 0.15 && Math.abs(e[0] - wx) + Math.abs(e[1] - wy) < 12) { n[h]++; break; }
+            }
+        }
+        if (DBG_ALIAS) log.log(String.format(java.util.Locale.US, "%.3f alias n=%s tot=%d map=%d", now, java.util.Arrays.toString(n), tot, wmap.size()));
+        int bh = 0;
+        for (int h = 1; h < hyp.length; h++) if (n[h] > n[bh]) bh = h;
+        if (bh != 0 && n[bh] >= n[0] + 3 && n[bh] >= 0.6 * tot) {
+            cam[0] += hyp[bh][0];
+            cam[1] += hyp[bh][1];
+            aliasFixes++;
+            log.log(String.format(java.util.Locale.US, "카메라 한 칸 착각 바로잡음 (%+.0f,%+.0f) 맞는 계단 %d→%d/%d", hyp[bh][0], hyp[bh][1], n[0], n[bh], tot));
+        }
+    }
+
     private static String arrStr(List<Integer> l) {
         StringBuilder b = new StringBuilder("[");
         for (int d : l) b.append(d > 0 ? "R" : "L");
@@ -511,7 +543,7 @@ public final class StairsBot {
         spots.add(new double[]{cx - hist.get(hist.size() - 1) * StairsVision.DX, cy + StairsVision.DY});
         if (stuck) spots.add(new double[]{cx, cy});
         for (double[] q : spots) {
-            if (V.score(q[0], q[1], 4) < StairsVision.THR && V.addShape(q[0], q[1])) {
+            if (!NOLEARN && V.score(q[0], q[1], 4) < StairsVision.THR && V.addShape(q[0], q[1])) {
                 V.match();
                 float[] t = V.bank.get(V.bank.size() - 1);
                 double[] best = null;
