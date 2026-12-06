@@ -52,6 +52,8 @@ public final class StairsBot {
     private int fineStill = 0;
     private double tLastTap = -9.0;
     private final double[] cam = {0, 0};
+    public double camX() { return cam[0]; }
+    public double camY() { return cam[1]; }
     private final List<double[]> wmap = new ArrayList<>();   // {wx, wy, t갱신, t처음}
     private double tPrevFrame = Double.NaN, lastNow = Double.NaN;
     private final double[] dts = new double[6];

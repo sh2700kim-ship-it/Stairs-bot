@@ -190,7 +190,7 @@ public final class StairsVision {
         final List<int[]> spots = new ArrayList<>();
         for (int hy = fya; hy < fyb; hy += 2)
             for (int hx = HTW / 2; hx < W2; hx += 2)
-                if (r2[hy * W2 + hx] > 0.45f) spots.add(new int[]{hx, hy});
+                if (r2[hy * W2 + hx] > SPOT) spots.add(new int[]{hx, hy});
         for (int[] sp : spots)
             for (int yy = Math.max(fya, sp[1] - 2); yy <= Math.min(fyb - 1, sp[1] + 2); yy++)
                 for (int xx = Math.max(0, sp[0] - 2); xx <= Math.min(W2 - 1, sp[0] + 2); xx++)
@@ -210,7 +210,7 @@ public final class StairsVision {
                 int cy = fya + ((hy - fya) / 2) * 2, cx = HTW / 2 + Math.max(0, (hx - HTW / 2) / 2) * 2;
                 cx = Math.min(cx, W2 - 1);
                 float cv = r2[cy * W2 + cx];
-                r2[i] = cv < -0.99f ? -1f : Math.min(cv, 0.45f);
+                r2[i] = cv < -0.99f ? -1f : Math.min(cv, SPOT);
             }
         for (double[] tm : tmaxT) for (int k = 0; k < nT; k++) tmax[k] = Math.max(tmax[k], tm[k]);
         for (int k = 0; k < useIdx.size(); k++) {
@@ -233,7 +233,7 @@ public final class StairsVision {
         for (int hy = hya; hy < hyb; hy++)
             for (int hx = 0; hx < W2; hx++) {
                 float v = r2[hy * W2 + hx];
-                if (v < THR - 0.17) continue;
+                if (v < CAND) continue;
                 boolean mx = true;
                 for (int yy = Math.max(0, hy - 4); yy <= Math.min(H2 - 1, hy + 4) && mx; yy++)
                     for (int xx = Math.max(0, hx - 6); xx <= Math.min(W2 - 1, hx + 6); xx++)
@@ -265,6 +265,8 @@ public final class StairsVision {
         blocks.addAll(keep);
     }
 
+    public static float SPOT = 0.35f;   // 대충 계산 값이 이보다 크면 주변을 촘촘히
+    public static double CAND = 0.45;   // 정밀 계산할 후보 기준
     public static int RF = 2;     // 후보 주변 정밀 계산 범위 (±px)
     static final int NT = Math.max(1, Math.min(4, Runtime.getRuntime().availableProcessors()));
     private static final java.util.concurrent.ExecutorService POOL = java.util.concurrent.Executors.newFixedThreadPool(NT, r -> {
@@ -307,7 +309,7 @@ public final class StairsVision {
         double s1 = i1[(y0 + HTH) * W1 + x0 + HTW] - i1[y0 * W1 + x0 + HTW] - i1[(y0 + HTH) * W1 + x0] + i1[y0 * W1 + x0];
         double s2 = i2[(y0 + HTH) * W1 + x0 + HTW] - i2[y0 * W1 + x0 + HTW] - i2[(y0 + HTH) * W1 + x0] + i2[y0 * W1 + x0];
         double var = s2 - s1 * s1 / n;
-        if (var < 1e-3) return;
+        if (var < 1e-3) { r2[hy * W2 + hx] = 0f; return; }    // 무늬 없는 곳(하늘 등) = 0 (PC/OpenCV 와 같음, -1 은 '화면 밖')
         double den = Math.sqrt(var);
         float best = -1f;
         for (int k = 0; k < useH.size(); k++) {
@@ -353,7 +355,7 @@ public final class StairsVision {
         double s2 = f2[(y0 + TH) * W1 + x0 + TW] - f2[y0 * W1 + x0 + TW] - f2[(y0 + TH) * W1 + x0] + f2[y0 * W1 + x0];
         int n = TH * TW;
         double var = s2 - s1 * s1 / n;
-        if (var < 1e-3) return -1;
+        if (var < 1e-3) return 0;
         double den = Math.sqrt(var), best = -1;
         for (float[] t : ts) {
             float acc = 0;
