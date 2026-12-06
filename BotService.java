@@ -113,7 +113,13 @@ public class BotService extends Service {
     private double lastLostSave = -99;
     private int lostSaves = 0;
 
-    private void ringSave(int steps) { ringSave("end_", String.valueOf(steps)); }
+    private final java.util.ArrayDeque<String> tapHist = new java.util.ArrayDeque<>();
+    private void ringSave(int steps) {
+        StringBuilder sb = new StringBuilder("마지막 탭들:");
+        synchronized (tapHist) { for (String x : tapHist) sb.append("\n  ").append(x); }
+        writeLog(sb.toString());
+        ringSave("end_", String.valueOf(steps));
+    }
 
     private void ringSave(String prefix, String tag) {
         if (ring == null || ringN == 0) return;
@@ -261,10 +267,18 @@ public class BotService extends Service {
                     boolean same = last != null && last[0] == t[0];
                     // PC 봇과 똑같은 간격: 같은 버튼이면 (방향전환 연타 0.07초 / 오르기 0.005초), 다른 버튼으로 옮기면 0.05초
                     sleep(same ? (t[3] > 0 ? StairsBot.TURN_GAP_MS : 5) : 50);
+                    int c0 = ts.nCancel, f0 = ts.nFail;
                     ts.tap((float) (t[0] * sw), (float) (t[1] * sh), (long) t[2]);
                     long t0 = SystemClock.elapsedRealtime();
                     sleep(5);
                     while (ts.busy() && SystemClock.elapsedRealtime() - t0 < 600) sleep(2);
+                    long lat = SystemClock.elapsedRealtime() - t0;
+                    String res = ts.nCancel != c0 ? "취소" : ts.nFail != f0 ? "실패" : ts.busy() ? "응답없음" : "ok";
+                    synchronized (tapHist) {
+                        tapHist.addLast(String.format(java.util.Locale.US, "%.3f %s %s %dms", nowS(), t[3] > 0 ? "돌기" : "오르기", res, lat));
+                        while (tapHist.size() > 30) tapHist.removeFirst();
+                    }
+                    if (!res.equals("ok") || lat > 200) writeLog("탭 이상: " + (t[3] > 0 ? "돌기" : "오르기") + " " + res + " " + lat + "ms");
                     lastExec = nowS();
                     last = t;
                     sleep(StairsBot.TAP_GAP_MS);

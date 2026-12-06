@@ -20,6 +20,7 @@ public class TouchService extends AccessibilityService {
     @Override public void onInterrupt() {}
     @Override public void onDestroy() { I = null; super.onDestroy(); }
 
+    public volatile int nDone = 0, nCancel = 0, nFail = 0;   // 탭 결과 (끝남/취소/보내기 실패)
     public boolean busy() { return busy; }
     public long doneAt() { return doneAt; }
 
@@ -56,10 +57,10 @@ public class TouchService extends AccessibilityService {
             GestureDescription g = new GestureDescription.Builder()
                     .addStroke(new GestureDescription.StrokeDescription(p, 0, Math.max(1, ms))).build();
             boolean ok = dispatchGesture(g, new GestureResultCallback() {
-                @Override public void onCompleted(GestureDescription gd) { doneAt = SystemClock.elapsedRealtime(); busy = false; }
-                @Override public void onCancelled(GestureDescription gd) { doneAt = SystemClock.elapsedRealtime(); busy = false; }
+                @Override public void onCompleted(GestureDescription gd) { nDone++; doneAt = SystemClock.elapsedRealtime(); busy = false; }
+                @Override public void onCancelled(GestureDescription gd) { nCancel++; doneAt = SystemClock.elapsedRealtime(); busy = false; }
             }, h);
-            if (!ok) busy = false;
+            if (!ok) { nFail++; busy = false; }
         });
     }
 }

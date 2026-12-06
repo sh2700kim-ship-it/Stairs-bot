@@ -11,9 +11,10 @@ public final class Plan {
     /** 앞으로 depth칸까지 가능한 길을 모두 보고 가장 잘 이어지는 쪽의 첫 방향을 n번 고름 (1=오른쪽, -1=왼쪽) */
     public static boolean CONT = System.getenv("NOCONT") == null;
     public static boolean EDGE = System.getenv("NOEDGE") == null;
+    public static double EDGE_PX = 18;
     /** 계단 틀(가로 53px)이 화면 밖으로 잘리는 자리는 '모름'(-1) */
     public static boolean onScr(StairsVision V, double x, double y) {
-        return x >= StairsVision.HTW + 2 && x <= V.W - StairsVision.HTW - 2 && y >= StairsVision.HTH + 2 && y <= V.H - StairsVision.HTH - 2;
+        return x >= EDGE_PX && x <= V.W - EDGE_PX && y >= StairsVision.HTH + 2 && y <= V.H - StairsVision.HTH - 2;
     }
     static double sc(StairsVision V, double x, double y) {
         if (EDGE && !onScr(V, x, y)) return -1.0;
