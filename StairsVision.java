@@ -456,7 +456,8 @@ public final class StairsVision {
     // ── 카메라 이동량 (위상 상관 + 칸끼리 맞추기 + 기준 프레임)
     private double[] prevReg = null, win = null;
     private int regW, regH;
-    public static int DS = 8;                       // 카메라 위상상관 축소 배율 (8 또는 4)
+    public static int DS = 0;   // 0: 밝기 줄무늬 비교(기본), 4/8: 위상상관 축소 배율
+    public static int DS_OLD = 8;                       // 카메라 위상상관 축소 배율 (8 또는 4)
     private int PR = 128, PC = 64;
     private Fft fr = new Fft(128), fc = new Fft(64);
     private double[] reg0, bufA, bufB, bufC, bufD, bufE, bufF;   // 1/4 크기로 계산 (대략값만 쓰고 칸끼리 맞추기로 정확히 바로잡음)
@@ -469,73 +470,131 @@ public final class StairsVision {
     public void clearPrev() { prevReg = null; pre = null; pblocks = null; }
     public void resetKey() { kblocks = null; }
 
+    private double[] pv, ph, pvPrev, phPrev;
+
+    /** 세로 줄무늬(행 평균)와 가로 줄무늬(열 평균)를 직전 화면과 맞춰 이동량 {dx, dy} (못 믿으면 null) */
+    private double[] profileShift(int a, int b) {
+        int rows = b - a;
+        if (pv == null || pv.length != rows) { pv = new double[rows]; ph = new double[W]; pvPrev = null; phPrev = null; }
+        double[] v1 = new double[rows], h1 = new double[W];
+        for (int y = 0; y < rows; y++) {
+            double s = 0; int o = (a + y) * W;
+            for (int x = 0; x < W; x++) { double q = g[o + x]; s += q; h1[x] += q; }
+            v1[y] = s / W;
+        }
+        for (int x = 0; x < W; x++) h1[x] /= rows;
+        double[] res = null;
+        if (pvPrev != null) {
+            double[] by = bestLag(pvPrev, v1, -2, 70);
+            double[] bx = bestLag(phPrev, h1, -130, 130);
+            if (by != null && bx != null && by[1] > 0.85 && bx[1] > 0.85) {
+                double dyp = by[0], dxp = bx[0];
+                if (dyp > -1 && dyp < 70 && Math.abs(Math.abs(dxp) - dyp * DX / DY) < 2 + 0.3 * dyp) res = new double[]{dxp, dyp};
+            }
+        }
+        pvPrev = v1; phPrev = h1;
+        return res;
+    }
+
+    /** cur[i + lag] 이 prev[i] 와 가장 닮은 lag (소수점까지) 와 그때 상관값 */
+    private static double[] bestLag(double[] prev, double[] cur, int lo, int hi) {
+        int n = prev.length;
+        double[] c = new double[hi - lo + 1];
+        int bi = -1; double bv = -2;
+        for (int L = lo; L <= hi; L++) {
+            int i0 = Math.max(0, -L), i1 = Math.min(n, n - L);
+            if (i1 - i0 < n / 2) { c[L - lo] = -2; continue; }
+            double ma = 0, mb = 0; int m = i1 - i0;
+            for (int i = i0; i < i1; i++) { ma += prev[i]; mb += cur[i + L]; }
+            ma /= m; mb /= m;
+            double sab = 0, saa = 0, sbb = 0;
+            for (int i = i0; i < i1; i++) { double p = prev[i] - ma, q = cur[i + L] - mb; sab += p * q; saa += p * p; sbb += q * q; }
+            double r = (saa > 1e-9 && sbb > 1e-9) ? sab / Math.sqrt(saa * sbb) : -2;
+            c[L - lo] = r;
+            if (r > bv) { bv = r; bi = L - lo; }
+        }
+        if (bi < 0) return null;
+        double off = 0;
+        if (bi > 0 && bi < c.length - 1 && c[bi - 1] > -2 && c[bi + 1] > -2) {
+            double d = c[bi - 1] - 2 * c[bi] + c[bi + 1];
+            if (d < 0) off = 0.5 * (c[bi - 1] - c[bi + 1]) / d;
+        }
+        return new double[]{bi + lo + off, bv};
+    }
+
     private double[] shift() {
         if (resetFlow) { clearPrev(); resetFlow = false; }
         int a = (int) (0.10 * H), b = (int) (0.78 * H);
-        int rw = W / DS, rh = (b - a) / DS;
-        int npr = DS == 8 ? 128 : 256, npc = DS == 8 ? 64 : 128;
-        if (npr != PR) { PR = npr; PC = npc; fr = new Fft(PR); fc = new Fft(PC); bufA = null; pre = null; win = null; }
-        if (reg0 == null || reg0.length != rw * rh) reg0 = new double[rw * rh];
-        double[] reg = reg0;
-        for (int y = 0; y < rh; y++)
-            for (int x = 0; x < rw; x++) {
-                double sm = 0;
-                for (int yy = 0; yy < DS; yy++) {
-                    int o = (a + DS * y + yy) * W + DS * x;
-                    for (int xx = 0; xx < DS; xx++) sm += g[o + xx];
-                }
-                reg[y * rw + x] = sm / (DS * DS);
-            }
         double sx = 0, sy = 0;
         boolean have = false;
-        if (win == null || regW != rw || regH != rh) {
-            regW = rw; regH = rh;
-            win = new double[rw * rh];
+        if (DS == 0) {
+            // 카메라 이동 어림값: 화면 세로·가로 밝기 줄무늬를 직전 화면과 비교 (원래 크기, 가벼움)
+            double[] sh = profileShift(a, b);
+            if (sh != null) { sx = sh[0]; sy = sh[1]; have = true; }
+        } else {
+            int rw = W / DS, rh = (b - a) / DS;
+            int npr = DS == 8 ? 128 : 256, npc = DS == 8 ? 64 : 128;
+            if (npr != PR) { PR = npr; PC = npc; fr = new Fft(PR); fc = new Fft(PC); bufA = null; pre = null; win = null; }
+            if (reg0 == null || reg0.length != rw * rh) reg0 = new double[rw * rh];
+            double[] reg = reg0;
             for (int y = 0; y < rh; y++)
-                for (int x = 0; x < rw; x++)
-                    win[y * rw + x] = (0.5 - 0.5 * Math.cos(2 * Math.PI * x / (rw - 1))) * (0.5 - 0.5 * Math.cos(2 * Math.PI * y / (rh - 1)));
-            pre = null;
-        }
-        if (bufA == null) { bufA = new double[PR * PC]; bufB = new double[PR * PC]; bufC = new double[PR * PC]; bufD = new double[PR * PC]; bufE = new double[PR * PC]; bufF = new double[PR * PC]; }
-        double[] re = pre == bufA ? bufC : bufA, im = pre == bufA ? bufD : bufB;
-        if (pre == null) { re = bufA; im = bufB; }
-        java.util.Arrays.fill(re, 0); java.util.Arrays.fill(im, 0);
-        for (int y = 0; y < rh && y < PR; y++)
-            for (int x = 0; x < rw && x < PC; x++) re[y * PC + x] = reg[y * rw + x] * win[y * rw + x];
-        Fft.fft2(re, im, PR, PC, fr, fc, false);
-        if (pre != null) {
-            double[] cr = bufE, ci = bufF;
-            java.util.Arrays.fill(cr, 0); java.util.Arrays.fill(ci, 0);
-            for (int i = 0; i < PR * PC; i++) {
-                // P = F1 * conj(F2),  F1 = 직전, F2 = 지금
-                double xr = pre[i] * re[i] + pim[i] * im[i];
-                double xi = pim[i] * re[i] - pre[i] * im[i];
-                double m = Math.sqrt(xr * xr + xi * xi);
-                if (m > 1e-12) { cr[i] = xr / m; ci[i] = xi / m; }
-            }
-            Fft.fft2(cr, ci, PR, PC, fr, fc, true);
-            // fftshift 후 최댓값
-            int by = 0, bx = 0; double bv = -1e18;
-            for (int i = 0; i < PR * PC; i++) if (cr[i] > bv) { bv = cr[i]; by = i / PC; bx = i % PC; }
-            double sw = 0, wx = 0, wy = 0;
-            for (int dy = -2; dy <= 2; dy++)
-                for (int dx = -2; dx <= 2; dx++) {
-                    int yy = ((by + dy) % PR + PR) % PR, xx = ((bx + dx) % PC + PC) % PC;
-                    double v = cr[yy * PC + xx];
-                    sw += v; wx += v * (bx + dx); wy += v * (by + dy);
+                for (int x = 0; x < rw; x++) {
+                    double sm = 0;
+                    for (int yy = 0; yy < DS; yy++) {
+                        int o = (a + DS * y + yy) * W + DS * x;
+                        for (int xx = 0; xx < DS; xx++) sm += g[o + xx];
+                    }
+                    reg[y * rw + x] = sm / (DS * DS);
                 }
-            double resp = sw / (PR * PC);
-            double tx = sw != 0 ? wx / sw : bx, ty = sw != 0 ? wy / sw : by;
-            // 감싸기: 절반 넘으면 음수 이동
-            if (tx > PC / 2.0) tx -= PC;
-            if (ty > PR / 2.0) ty -= PR;
-            // OpenCV phaseCorrelate(prev, cur) 부호: 지금 프레임이 (dx,dy) 만큼 밀림
-            double dxp = -tx * DS, dyp = -ty * DS;
-            if (resp > 0.1 && dyp > -1 && dyp < 70 && Math.abs(Math.abs(dxp) - dyp * DX / DY) < 2 + 0.3 * dyp) {
-                sx = dxp; sy = dyp; have = true;
+            if (win == null || regW != rw || regH != rh) {
+                regW = rw; regH = rh;
+                win = new double[rw * rh];
+                for (int y = 0; y < rh; y++)
+                    for (int x = 0; x < rw; x++)
+                        win[y * rw + x] = (0.5 - 0.5 * Math.cos(2 * Math.PI * x / (rw - 1))) * (0.5 - 0.5 * Math.cos(2 * Math.PI * y / (rh - 1)));
+                pre = null;
             }
+            if (bufA == null) { bufA = new double[PR * PC]; bufB = new double[PR * PC]; bufC = new double[PR * PC]; bufD = new double[PR * PC]; bufE = new double[PR * PC]; bufF = new double[PR * PC]; }
+            double[] re = pre == bufA ? bufC : bufA, im = pre == bufA ? bufD : bufB;
+            if (pre == null) { re = bufA; im = bufB; }
+            java.util.Arrays.fill(re, 0); java.util.Arrays.fill(im, 0);
+            for (int y = 0; y < rh && y < PR; y++)
+                for (int x = 0; x < rw && x < PC; x++) re[y * PC + x] = reg[y * rw + x] * win[y * rw + x];
+            Fft.fft2(re, im, PR, PC, fr, fc, false);
+            if (pre != null) {
+                double[] cr = bufE, ci = bufF;
+                java.util.Arrays.fill(cr, 0); java.util.Arrays.fill(ci, 0);
+                for (int i = 0; i < PR * PC; i++) {
+                    // P = F1 * conj(F2),  F1 = 직전, F2 = 지금
+                    double xr = pre[i] * re[i] + pim[i] * im[i];
+                    double xi = pim[i] * re[i] - pre[i] * im[i];
+                    double m = Math.sqrt(xr * xr + xi * xi);
+                    if (m > 1e-12) { cr[i] = xr / m; ci[i] = xi / m; }
+                }
+                Fft.fft2(cr, ci, PR, PC, fr, fc, true);
+                // fftshift 후 최댓값
+                int by = 0, bx = 0; double bv = -1e18;
+                for (int i = 0; i < PR * PC; i++) if (cr[i] > bv) { bv = cr[i]; by = i / PC; bx = i % PC; }
+                double sw = 0, wx = 0, wy = 0;
+                for (int dy = -2; dy <= 2; dy++)
+                    for (int dx = -2; dx <= 2; dx++) {
+                        int yy = ((by + dy) % PR + PR) % PR, xx = ((bx + dx) % PC + PC) % PC;
+                        double v = cr[yy * PC + xx];
+                        sw += v; wx += v * (bx + dx); wy += v * (by + dy);
+                    }
+                double resp = sw / (PR * PC);
+                double tx = sw != 0 ? wx / sw : bx, ty = sw != 0 ? wy / sw : by;
+                // 감싸기: 절반 넘으면 음수 이동
+                if (tx > PC / 2.0) tx -= PC;
+                if (ty > PR / 2.0) ty -= PR;
+                // OpenCV phaseCorrelate(prev, cur) 부호: 지금 프레임이 (dx,dy) 만큼 밀림
+                double dxp = -tx * DS, dyp = -ty * DS;
+                if (resp > 0.1 && dyp > -1 && dyp < 70 && Math.abs(Math.abs(dxp) - dyp * DX / DY) < 2 + 0.3 * dyp) {
+                    sx = dxp; sy = dyp; have = true;
+                }
+            }
+            pre = re; pim = im;
         }
-        pre = re; pim = im;
         prevReg = null;
         // 칸끼리 맞추기
         if (pblocks != null && !pblocks.isEmpty() && blocks.size() >= 2) {
