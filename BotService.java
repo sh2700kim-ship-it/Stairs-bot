@@ -110,18 +110,23 @@ public class BotService extends Service {
         ringN = Math.min(RING, ringN + 1);
     }
 
-    private void ringSave(int steps) {
+    private double lastLostSave = -99;
+    private int lostSaves = 0;
+
+    private void ringSave(int steps) { ringSave("end_", String.valueOf(steps)); }
+
+    private void ringSave(String prefix, String tag) {
         if (ring == null || ringN == 0) return;
         final int hw = pw / 2, hh = ph / 2, n = ringN, start = (ringI - ringN + RING) % RING;
         final int[][] copy = new int[n][];
         final String[] txt = new String[n];
         for (int k = 0; k < n; k++) { copy[k] = ring[(start + k) % RING].clone(); txt[k] = ringTxt[(start + k) % RING]; }
         gameNo++;
-        final String name = new java.text.SimpleDateFormat("MMdd_HHmmss", java.util.Locale.US).format(new java.util.Date()) + "_" + steps;
+        final String name = new java.text.SimpleDateFormat("MMdd_HHmmss", java.util.Locale.US).format(new java.util.Date()) + "_" + tag;
         ringN = 0;
         new Thread(() -> {
             try {
-                java.io.File dir = new java.io.File(getExternalFilesDir(null), "end_" + name);
+                java.io.File dir = new java.io.File(getExternalFilesDir(null), prefix + name);
                 if (!dir.mkdirs() && !dir.isDirectory()) { writeLog("장면 저장 실패: 폴더를 못 만듦 " + dir); return; }
                 java.io.FileWriter w = new java.io.FileWriter(new java.io.File(dir, "frames.txt"));
                 for (int k = 0; k < n; k++) {
@@ -133,7 +138,7 @@ public class BotService extends Service {
                     w.write(String.format(java.util.Locale.US, "%03d %s\n", k, txt[k]));
                 }
                 w.close();
-                writeLog("장면 저장 완료: end_" + name + " (" + n + "장)");
+                writeLog("장면 저장 완료: " + prefix + name + " (" + n + "장)");
             } catch (Throwable e) {
                 writeLog("장면 저장 실패: " + e);
             }
@@ -376,8 +381,17 @@ public class BotService extends Service {
         msStep = 0.9 * msStep + 0.1 * (tC - tB) / 1e6;
         if (b.kind.startsWith("게임 화면 아님")) clearTaps();
         if (!b.kind.startsWith("게임 화면 아님") || b.ended != null) ringPut(b, now);
+        if (b.lostPx > 0) {
+            // 위치를 크게 놓쳤던 순간: 직전 장면들을 따로 저장 (5초에 한 번, 판마다 최대 20번)
+            if (now - lastLostSave > 5 && lostSaves < 20) {
+                ringSave("lost_", b.steps + "_" + b.lostPx + "px");
+                lastLostSave = now; lostSaves++;
+            }
+            b.lostPx = 0;
+        }
         if (b.ended != null) {
             int n = b.ended;
+            lostSaves = 0;
             ringSave(n);
             b.ended = null;
             if (n > best) best = n;

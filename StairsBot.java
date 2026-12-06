@@ -28,7 +28,8 @@ public final class StairsBot {
 
     public final StairsVision V;
     public String kind = "";
-    public String dbg = "";               // 판단 내부 값 (기록용)
+    public String dbg = "";
+    public int lostPx = 0;                // 위치를 크게(60px+) 다시 맞춘 순간 (바깥에서 장면 저장 후 0 으로)               // 판단 내부 값 (기록용)
     public int steps = 0;
     public int scoreNow = -1;
     public Integer ended = null;
@@ -347,6 +348,8 @@ public final class StairsBot {
             else if (!(c != null && c[0] < 22)) c = new double[]{0, fx, fy};
             if (!wait) {
                 double nx = c[1] - cam[0], ny = c[2] - cam[1];
+                if (endW != null && Math.abs(nx - endW[0]) + Math.abs(ny - endW[1]) >= 60)
+                    lostPx = (int) (Math.abs(nx - endW[0]) + Math.abs(ny - endW[1]));
                 if (endW == null || Math.abs(nx - endW[0]) + Math.abs(ny - endW[1]) > 25) {
                     if (endW != null) log.log(String.format(java.util.Locale.US, "위치 다시 맞춤 (예상과 %.0fpx 차이, 예상 화면(%.0f,%.0f) → 캐릭 칸(%.0f,%.0f), 칸%d 점수%d)",
                             Math.abs(nx - endW[0]) + Math.abs(ny - endW[1]), endW[0] + cam[0], endW[1] + cam[1], c[1], c[2], steps, scoreNow));
