@@ -9,6 +9,20 @@ public final class Plan {
     static final double DX = StairsVision.DX, DY = StairsVision.DY;
 
     /** 앞으로 depth칸까지 가능한 길을 모두 보고 가장 잘 이어지는 쪽의 첫 방향을 n번 고름 (1=오른쪽, -1=왼쪽) */
+    public static boolean CONT = System.getenv("NOCONT") == null;
+    public static boolean EDGE = System.getenv("NOEDGE") == null;
+    /** 계단 틀(가로 53px)이 화면 밖으로 잘리는 자리는 '모름'(-1) */
+    public static boolean onScr(StairsVision V, double x, double y) {
+        return x >= StairsVision.HTW + 2 && x <= V.W - StairsVision.HTW - 2 && y >= StairsVision.HTH + 2 && y <= V.H - StairsVision.HTH - 2;
+    }
+    static double sc(StairsVision V, double x, double y) {
+        if (EDGE && !onScr(V, x, y)) return -1.0;
+        return V.score(x, y);
+    }
+    static boolean inHide(double[] h, double x, double y) {
+        return Math.abs(x - h[0]) < StairsVision.HIDE_DX && h[1] - StairsVision.HIDE_UP < y && y < h[1] + StairsVision.HIDE_DN;
+    }
+
     public static List<Integer> plan(StairsVision V, double cx, double cy, int n, int depth, double evid,
                                      Double firstMin, double[] hide, Double strictOffs) {
         List<Integer> out = new ArrayList<>();
@@ -25,7 +39,7 @@ public final class Plan {
                     if (j == 0) first = s;
                     x += s * DX;
                     y -= DY;
-                    double v = V.score(x, y);
+                    double v = sc(V, x, y);
                     if (v < -0.5) {
                         if (j < 2) { if (first > 0) offR = true; else offL = true; }
                         v = 0.0;
@@ -39,13 +53,21 @@ public final class Plan {
             if (hi < 0.8 || Math.abs(a - b) < 0.35) break;
             int s1 = a > b ? 1 : -1;
             boolean offOther = s1 > 0 ? offL : offR;
-            if (offOther && V.score(cx + s1 * DX, cy - DY) < 0.7) break;
-            double vs = V.score(cx + s1 * DX, cy - DY), vo = V.score(cx - s1 * DX, cy - DY);
+            if (offOther && sc(V, cx + s1 * DX, cy - DY) < 0.7) break;
+            double vs = sc(V, cx + s1 * DX, cy - DY), vo = sc(V, cx - s1 * DX, cy - DY);
             if (vs < -0.5 || (vo < -0.5 && vs < (strictOffs == null ? 0.7 : strictOffs))) break;
             if (firstMin != null && vs < firstMin) {
                 double nx = cx + s1 * DX, ny = cy - DY;
                 if (!(hide != null && Math.abs(nx - hide[0]) < StairsVision.HIDE_DX
                         && hide[1] - StairsVision.HIDE_UP < ny && ny < hide[1] + StairsVision.HIDE_DN)) break;
+            }
+            // 다음 칸 뒤에 이어지는 칸이 화면 안인데 하나도 없으면 가짜(캐릭터 효과·동전 등)로 봄
+            if (CONT) {
+                double nx = cx + s1 * DX, ny = cy - DY;
+                double c1x = nx + DX, c2x = nx - DX, c_y = ny - DY;
+                boolean on1 = onScr(V, c1x, c_y), on2 = onScr(V, c2x, c_y);
+                boolean hid = hide != null && (inHide(hide, c1x, c_y) || inHide(hide, c2x, c_y) || inHide(hide, nx, ny));
+                if (on1 && on2 && !hid && Math.max(sc(V, c1x, c_y), sc(V, c2x, c_y)) < 0.45) break;
             }
             out.add(s1);
             cx += s1 * DX;

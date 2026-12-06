@@ -439,7 +439,8 @@ public final class StairsBot {
             double[] c = nearestTo(V.blocks, fx, fy);
             double bx = (c != null && c[0] <= 10) ? c[1] : fx, by = (c != null && c[0] <= 10) ? c[2] : fy;
             double[] scd = new double[3];
-            for (int d = -1; d <= 1; d += 2) {
+            boolean edgeUnknown = Plan.EDGE && (!Plan.onScr(V, bx + StairsVision.DX, by - StairsVision.DY) || !Plan.onScr(V, bx - StairsVision.DX, by - StairsVision.DY));
+            if (!edgeUnknown) for (int d = -1; d <= 1; d += 2) {
                 double a = V.score(bx + d * StairsVision.DX, by - StairsVision.DY);
                 double b = V.score(bx + 2 * d * StairsVision.DX, by - 2 * StairsVision.DY);
                 double cc = colorScore(px, pw, ph, bx + d * StairsVision.DX, by - StairsVision.DY, W);
@@ -448,7 +449,7 @@ public final class StairsBot {
             int best = scd[2] >= scd[0] ? 1 : -1;
             double sb = scd[best + 1], margin = sb - scd[-best + 1];
             boolean late = stuck > lateStuck && fineStill >= 3;
-            if ((late && sb > lateBest && margin > lateMargin) || (stuck > giveupStuck && margin > giveupMargin) || (!late && sb > 0.6 && margin > 0.3)) {
+            if (!edgeUnknown && ((late && sb > lateBest && margin > lateMargin) || (stuck > giveupStuck && margin > giveupMargin) || (!late && sb > 0.6 && margin > 0.3))) {
                 full.add(best);
                 endW = new double[]{bx - cam[0], by - cam[1]};
                 syncSteps = steps;
