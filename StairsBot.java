@@ -497,7 +497,7 @@ public final class StairsBot {
 
     /** 카메라가 계단 한 칸만큼 통째로 밀렸는지(직선 구간에서 생기는 착각) 지도와 맞춰 보고 바로잡음 */
     public int aliasFixes = 0;
-    public static boolean SYNC_HOLD = System.getenv("NOHOLD") == null;
+    public static boolean SYNC_HOLD = System.getenv("HOLD") != null;
     private double waitSince = -9;
     public static boolean NOLEARN = System.getenv("NOLEARN") != null;
     public static boolean ALIAS_MAP = System.getenv("ALIASMAP") != null;
