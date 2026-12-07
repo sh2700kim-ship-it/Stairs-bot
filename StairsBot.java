@@ -191,6 +191,7 @@ public final class StairsBot {
         double medDt = dtsN >= 6 ? dd[3] : 0.03;
         double gapThr = Math.max(0.1, 2.5 * medDt);
         if (dtf > gapThr && steps > 0) {
+            if (waitSync != steps) waitSince = now;
             waitSync = steps;
             if (dtf > 2 * gapThr) log.log(String.format("화면을 %.2f초 늦게 받음 → 위치 다시 맞춘 뒤 계속", dtf));
         }
@@ -274,6 +275,16 @@ public final class StairsBot {
         fineStill = spd >= 20 ? 0 : fineStill + 1;
         int qlen = touch != null ? touch.qlen() : 0;
         double fx = StairsVision.FX * W, fy = StairsVision.FY * H;
+        // 다음 화면의 카메라 이동 예측 (캐릭터가 기준점 F 에서 떨어진 만큼 따라감, 45ms 에 약 절반)
+        if (endW != null && steps > 0) {
+            int dn = (scoreNow >= 0 && steps - scoreNow >= 0 && steps - scoreNow <= hist.size()) ? scoreNow : Math.max(0, steps - qlen);
+            int k2 = Math.max(0, Math.min(hist.size(), steps - dn));
+            int hs2 = 0;
+            for (int i = hist.size() - k2; i < hist.size(); i++) hs2 += hist.get(i);
+            double chx = endW[0] + cam[0] - hs2 * StairsVision.DX, chy = endW[1] + cam[1] + k2 * StairsVision.DY;
+            double a = 1 - Math.pow(0.5, dt / 0.045);
+            V.predX = a * (fx - chx); V.predY = a * (fy - chy); V.havePred = true;
+        } else V.havePred = false;
         // 점수 숫자 자리가 그대로인지
         int sy0 = (int) (0.176 * H), sy1 = (int) (0.232 * H), sx0 = (int) (0.33 * W), sx1 = (int) (0.65 * W);
         float[] sc = new float[(sy1 - sy0) * (sx1 - sx0)];
@@ -393,7 +404,19 @@ public final class StairsBot {
             fresh.add(forceFirst);
         }
         if (steps > 0) forceFirst = null;
-        if (syncSteps != steps && steps > 0 && ((fresh.isEmpty() && qlen == 0) || (waitSync == steps && !endClear))) {
+        // 멈춰서 위치를 맞추려고 기다리던 중이면, 캐릭터 발밑으로 위치를 맞추기 전에는 새로 누르지 않음
+        // (화면이 캐릭터를 따라 크게 움직이는 동안 한 칸 어긋난 자리에서 계산하면 반대 방향을 누름)
+        boolean holdSync = SYNC_HOLD && qlen == 0 && waitSync == steps && scoreNow == steps && now - waitSince < 0.8;
+        // 줄을 다 누른 뒤 화면이 캐릭터를 따라 크게 움직이는 중에 '방향 바꾸기'부터 누르려 하면,
+        // 화면이 멈춰 발밑 칸으로 위치를 맞출 때까지 잠깐 기다림 (죽는 칸은 거의 다 방향 바뀌는 칸)
+        int lastDir = hist.isEmpty() ? facing : hist.get(hist.size() - 1);
+        double sinceTap = now - Math.max(tLastTap, touch != null ? touch.lastExec() : -9.0);
+        if (SYNC_HOLD && !holdSync && qlen == 0 && scoreNow == steps && syncSteps != steps && fineStill < 2
+                && !fresh.isEmpty() && fresh.get(0) != lastDir && sinceTap < 0.6) {
+            holdSync = true;
+        }
+        if (syncSteps != steps && steps > 0 && ((fresh.isEmpty() && qlen == 0) || (waitSync == steps && !endClear) || holdSync)) {
+            if (waitSync != steps) waitSince = now;
             waitSync = steps;
             kind = "다음 칸 가림 → 위치 맞추는 중";
             return;
@@ -474,6 +497,8 @@ public final class StairsBot {
 
     /** 카메라가 계단 한 칸만큼 통째로 밀렸는지(직선 구간에서 생기는 착각) 지도와 맞춰 보고 바로잡음 */
     public int aliasFixes = 0;
+    public static boolean SYNC_HOLD = System.getenv("NOHOLD") == null;
+    private double waitSince = -9;
     public static boolean NOLEARN = System.getenv("NOLEARN") != null;
     public static boolean ALIAS_MAP = System.getenv("ALIASMAP") != null;
     public static boolean DBG_ALIAS = System.getenv("DBG_ALIAS") != null;

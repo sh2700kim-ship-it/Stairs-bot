@@ -460,6 +460,9 @@ public final class StairsVision {
     public static boolean MASK_CHAR = System.getenv("MASK") != null;
     public static boolean PC_MEAN = System.getenv("PCMEAN") != null;
     public static boolean MOT2D = System.getenv("NO2D") == null;
+    public static boolean PRED = System.getenv("PRED") != null;
+    public boolean havePred = false;
+    public double predX = 0, predY = 0;
     public static int DS = 8;   // 8: 위상상관 1/8 크기 (v1.10 과 같음), 0: 밝기 줄무늬 비교(v1.11 시험, 폰에서 더 나빴음)
     public static int DS_OLD = 8;                       // 카메라 위상상관 축소 배율 (8 또는 4)
     private int PR = 128, PC = 64;
@@ -644,6 +647,9 @@ public final class StairsVision {
             double priorX, priorY;
             if (have) { priorX = sx; priorY = sy; }
             else { priorX = pshift[0] * 0.7; priorY = pshift[1] * 0.7; }
+            // 카메라는 캐릭터를 따라감 → 캐릭터가 화면 기준점에서 떨어진 만큼 다음 화면이 움직임 (예측)
+            // 위상상관이 배경(느리게 움직임)에 끌려 예측과 크게 다르면 예측을 기준으로 씀
+            if (PRED && havePred && (!have || Math.abs(sx - predX) + Math.abs(sy - predY) > 30)) { priorX = predX; priorY = predY; }
             double bestKey = 1e18; double bsx = 0, bsy = 0; boolean found = false;
             int top = 0;
             List<double[]> res = new ArrayList<>();

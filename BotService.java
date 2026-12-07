@@ -421,8 +421,7 @@ public class BotService extends Service {
         if (t - statT > 700) {
             fps = frames * 1000.0 / Math.max(1, t - statT);
             frames = 0; statT = t;
-            updateStatus(String.format(java.util.Locale.KOREA, "%.0ffps(계산 %.0fms) %s %d칸 (최고 %d) | %s | %s",
-                    fps, msOcr + msStep, versus ? "대결" : "솔로", b.steps, best, b.kind, lastLog));
+            updateStatus(String.format(java.util.Locale.KOREA, "%.0ffps %d칸 최고%d", fps, b.steps, best));
             writeLog(String.format(java.util.Locale.US, "속도 %.0ffps 점수읽기 %.1fms 판단 %.1fms (계단찾기 %.1f 카메라 %.1f) 모양%d개 줄%d",
                     fps, msOcr, msStep, b.V.msMatch, b.V.msShift, b.V.bank.size(), touch.qlen()));
         }
@@ -471,12 +470,15 @@ public class BotService extends Service {
         status.setTextColor(Color.WHITE);
         status.setTextSize(11);
         status.setPadding(12, 0, 12, 0);
-        status.setMaxWidth((int) (sw * 0.55));
+        status.setMaxWidth((int) (sw * 0.40));
+        status.setMaxLines(1);
+        status.setSingleLine(true);
+        status.setEllipsize(android.text.TextUtils.TruncateAt.END);
         status.setText("정지됨 (▶ 눌러 시작)");
         overlay.addView(toggle);
         overlay.addView(mode);
-        overlay.addView(status);
         overlay.addView(close);
+        overlay.addView(status);
 
         final WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
                 WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
