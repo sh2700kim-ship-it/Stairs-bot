@@ -463,6 +463,13 @@ public final class StairsVision {
     public static boolean PRED = System.getenv("PRED") != null;
     public boolean havePred = false;
     public double predX = 0, predY = 0;
+    public static int MAXPAIR = 16;
+    static List<double[]> topK(List<double[]> l, int k) {
+        if (l.size() <= k) return l;
+        List<double[]> c = new ArrayList<>(l);
+        c.sort((x, y) -> Double.compare(y[2], x[2]));
+        return c.subList(0, k);
+    }
     public static int DS = 8;   // 8: 위상상관 1/8 크기 (v1.10 과 같음), 0: 밝기 줄무늬 비교(v1.11 시험, 폰에서 더 나빴음)
     public static int DS_OLD = 8;                       // 카메라 위상상관 축소 배율 (8 또는 4)
     private int PR = 128, PC = 64;
@@ -656,7 +663,9 @@ public final class StairsVision {
             if (MOT2D) {
                 // 화면 이동은 대각선만이 아님 (카메라가 가로·세로 따로 따라감) → 계단 짝마다 이동 후보를 만들어 셈
                 java.util.HashSet<Long> seen = new java.util.HashSet<>();
-                for (double[] p0 : pblocks) for (double[] q0 : blocks) {
+                // 계단이 아주 많을 때(금색 구간·동전) 계산이 폭증하지 않게 점수 높은 것만 짝 후보로
+                List<double[]> pc0 = topK(pblocks, MAXPAIR), qc0 = topK(blocks, MAXPAIR);
+                for (double[] p0 : pc0) for (double[] q0 : qc0) {
                     double cx0 = q0[0] - p0[0], cy0 = q0[1] - p0[1];
                     if (cy0 < -2 || cy0 > 48 || Math.abs(cx0) > 100) continue;
                     long key0 = ((long) Math.round(cx0) + 1000) * 10000 + Math.round(cy0) + 1000;
@@ -726,8 +735,13 @@ public final class StairsVision {
         double[] best = null; double[] bestK = null;
         if (blocks.size() >= 3) {
             if (MOT2D) {
-                for (double t = accY - 6; t <= accY + 6.01; t += 0.5)
-                    for (double ssx = accX - 6; ssx <= accX + 6.01; ssx += 0.5) {
+                // 1px 간격으로 찾고, 찾은 곳 주변만 0.5px 로 다듬기 (계산량 약 1/3)
+                for (int pass = 0; pass < 2; pass++) {
+                  double gx0, gy0, gr, gs;
+                  if (pass == 0) { gx0 = accX; gy0 = accY; gr = 6; gs = 1.0; }
+                  else { if (best == null) break; gx0 = best[0]; gy0 = best[1]; gr = 0.5; gs = 0.5; }
+                  for (double t = gy0 - gr; t <= gy0 + gr + 0.01; t += gs)
+                    for (double ssx = gx0 - gr; ssx <= gx0 + gr + 0.01; ssx += gs) {
                         int nh = 0; double err = 0;
                         for (double[] p : kblocks) {
                             double m = 1e9;
@@ -741,6 +755,7 @@ public final class StairsVision {
                             }
                         }
                     }
+                }
             }
             int[] sgs = MOT2D ? new int[0] : Math.abs(accX) < 3 ? new int[]{1, -1} : new int[]{accX > 0 ? 1 : -1};
             for (int sg : sgs) {

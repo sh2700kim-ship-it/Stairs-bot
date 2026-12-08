@@ -341,6 +341,29 @@ public final class StairsBot {
             if (mid) { steps = sn; syncSteps = sn; log.log("이미 " + sn + "칸 올라간 상태에서 출발"); }
         }
 
+        // ── 캐릭터(빨간 옷) 머리 위치로 발밑 칸 바로 찾기 → 화면이 멈추길 기다리지 않고 위치 맞춤
+        //    (서 있을 때 머리 꼭대기 = 발밑 칸 중심보다 159px 위, 가로 2px 오른쪽. 폰 화면 46장에서 편차 1px)
+        double tTap0 = Math.max(tLastTap, touch != null ? touch.lastExec() : -9.0);
+        if (CHAR_SYNC && steps > 0 && qlen == 0 && scoreNow == steps && now - tTap0 > 0.08 && endW != null && syncSteps != steps) {
+            double[] cs = charStair(px, pw, ph);
+            if (cs != null) {
+                double hwx = cs[0] - cam[0], hwy = cs[1] - cam[1], swx = cs[2] - cam[0], swy = cs[3] - cam[1];
+                boolean stable = lastChar != null && Math.abs(lastChar[0] - hwx) + Math.abs(lastChar[1] - hwy) < 5
+                        && Math.abs(lastChar[2] - swx) + Math.abs(lastChar[3] - swy) < 8 && lastCharSteps == steps;
+                lastChar = new double[]{hwx, hwy, swx, swy}; lastCharSteps = steps;
+                if (stable) {
+                    double d = Math.abs(swx - endW[0]) + Math.abs(swy - endW[1]);
+                    if (d > 25) {
+                        log.log(String.format(java.util.Locale.US, "캐릭터 위치로 바로잡음 (%.0fpx 차이, 칸%d)", d, steps));
+                        if (d >= 60) lostPx = (int) d;
+                    }
+                    endW = new double[]{swx, swy};
+                    syncSteps = steps;
+                    charSyncs++;
+                }
+            } else lastChar = null;
+        } else lastChar = null;
+
         // ── 위치 다시 맞추기
         double tTap = Math.max(tLastTap, touch != null ? touch.lastExec() : -9.0);
         double maxDts = 0;
@@ -526,6 +549,54 @@ public final class StairsBot {
             aliasFixes++;
             log.log(String.format(java.util.Locale.US, "카메라 한 칸 착각 바로잡음 (%+.0f,%+.0f) 맞는 계단 %d→%d/%d", hyp[bh][0], hyp[bh][1], n[0], n[bh], tot));
         }
+    }
+
+    public static boolean CHAR_SYNC = System.getenv("NOCHAR") == null;
+    public int charSyncs = 0;
+    private double[] lastChar = null;
+    private int lastCharSteps = -1;
+    private boolean[] cmask; private int[] cq;
+    /** 빨간 옷 캐릭터 찾기 → {머리x, 머리y, 발밑칸x, 발밑칸y} (화면 좌표) 또는 null */
+    public double[] charStair(int[] px, int pw, int ph) {
+        double sc = pw / 360.0;
+        int y0 = (int) (0.22 * ph), y1 = (int) (0.76 * ph);
+        int gw = pw / 2, gh = (y1 - y0) / 2;
+        if (cmask == null || cmask.length != gw * gh) { cmask = new boolean[gw * gh]; cq = new int[gw * gh]; }
+        for (int gy = 0; gy < gh; gy++)
+            for (int gx = 0; gx < gw; gx++) {
+                int c = px[(y0 + 2 * gy) * pw + 2 * gx];
+                int r = (c >> 16) & 255, g = (c >> 8) & 255, b = c & 255;
+                cmask[gy * gw + gx] = r > 140 && g < 90 && b < 90 && r - g > 70;
+            }
+        int bestA = 0, bx0 = 0, bx1 = 0, by0 = 0, by1 = 0;
+        for (int i = 0; i < gw * gh; i++) {
+            if (!cmask[i]) continue;
+            int h = 0, t = 0; cq[t++] = i; cmask[i] = false;
+            int mnx = 1 << 30, mxx = -1, mny = 1 << 30, mxy = -1, a = 0;
+            while (h < t) {
+                int j = cq[h++]; int x = j % gw, y = j / gw; a++;
+                mnx = Math.min(mnx, x); mxx = Math.max(mxx, x); mny = Math.min(mny, y); mxy = Math.max(mxy, y);
+                for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) {
+                    int xx = x + dx, yy = y + dy;
+                    if (xx < 0 || yy < 0 || xx >= gw || yy >= gh) continue;
+                    int k = yy * gw + xx;
+                    if (cmask[k]) { cmask[k] = false; cq[t++] = k; }
+                }
+            }
+            if (a > bestA) { bestA = a; bx0 = mnx; bx1 = mxx; by0 = mny; by1 = mxy; }
+        }
+        if (bestA < 150 * sc * sc || (by1 - by0) * 2 < 40 * sc) return null;
+        double hx = (bx0 + bx1 + 1) * 1.0, hy = y0 + 2.0 * by0;      // 원래 좌표 (격자 2px)
+        double sx = hx - 2 * sc, sy = hy + 159 * sc;
+        double[] best = null; double bd = 1e9;
+        for (double[] b : V.blocks) {
+            if (Math.abs(b[0] - sx) < 14 * sc && Math.abs(b[1] - sy) < 10 * sc) {
+                double d = Math.abs(b[0] - sx) + Math.abs(b[1] - sy);
+                if (d < bd) { bd = d; best = b; }
+            }
+        }
+        if (best == null) return null;
+        return new double[]{hx, hy, best[0], best[1]};
     }
 
     private static String arrStr(List<Integer> l) {
