@@ -344,8 +344,10 @@ public final class StairsBot {
         // ── 캐릭터(빨간 옷) 머리 위치로 발밑 칸 바로 찾기 → 화면이 멈추길 기다리지 않고 위치 맞춤
         //    (서 있을 때 머리 꼭대기 = 발밑 칸 중심보다 159px 위, 가로 2px 오른쪽. 폰 화면 46장에서 편차 1px)
         double tTap0 = Math.max(tLastTap, touch != null ? touch.lastExec() : -9.0);
+        double[] csAll = (CHAR_SYNC && steps > 0) ? charStair(px, pw, ph) : null;
+        charNow = csAll;
         if (CHAR_SYNC && steps > 0 && qlen == 0 && scoreNow == steps && now - tTap0 > 0.08 && endW != null && syncSteps != steps) {
-            double[] cs = charStair(px, pw, ph);
+            double[] cs = csAll;
             if (cs != null) {
                 double hwx = cs[0] - cam[0], hwy = cs[1] - cam[1], swx = cs[2] - cam[0], swy = cs[3] - cam[1];
                 boolean stable = lastChar != null && Math.abs(lastChar[0] - hwx) + Math.abs(lastChar[1] - hwy) < 5
@@ -553,7 +555,14 @@ public final class StairsBot {
 
     public static boolean CHAR_SYNC = System.getenv("NOCHAR") == null;
     public int charSyncs = 0;
+    /** 매 화면 상태 한 줄 (판 전체 기록용): 실제 화면 기준 줄끝·카메라·캐릭 머리 */
+    public String frameState() {
+        String e = endW == null ? "-" : String.format(java.util.Locale.US, "%.0f,%.0f", endW[0] + cam[0], endW[1] + cam[1]);
+        String c = charNow == null ? "-" : String.format(java.util.Locale.US, "%.0f,%.0f/%.0f,%.0f", charNow[0], charNow[1], charNow[2], charNow[3]);
+        return String.format(java.util.Locale.US, "e %s c %.1f,%.1f h %s f%d", e, cam[0], cam[1], c, fineStill);
+    }
     private double[] lastChar = null;
+    private double[] charNow = null;
     private int lastCharSteps = -1;
     private boolean[] cmask; private int[] cq;
     /** 빨간 옷 캐릭터 찾기 → {머리x, 머리y, 발밑칸x, 발밑칸y} (화면 좌표) 또는 null */

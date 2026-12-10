@@ -106,6 +106,12 @@ public class BotService extends Service {
         for (int y = 0; y < hh; y++)
             for (int x = 0; x < hw; x++) d[y * hw + x] = px[(2 * y) * pw + 2 * x] | 0xFF000000;
         ringTxt[ringI] = String.format(java.util.Locale.US, "%.3f 칸%d 점수%d 줄%d %s | %s", now, b.steps, b.scoreNow, touch.qlen(), b.kind, b.dbg);
+        // 판 전체 매 화면 기록 (죽기 훨씬 전에 생긴 어긋남을 녹화 영상과 맞춰 찾기 위함)
+        if (b.steps > 0) {
+            if (gameLog.length() > 4_000_000 || b.steps + 5 < glSteps) gameLog.setLength(0);
+            glSteps = b.steps;
+            gameLog.append(String.format(java.util.Locale.US, "%.3f %d %d %d %s | %s\n", now, b.steps, b.scoreNow, touch.qlen(), b.frameState(), b.kind));
+        }
         ringI = (ringI + 1) % RING;
         ringN = Math.min(RING, ringN + 1);
     }
@@ -114,7 +120,18 @@ public class BotService extends Service {
     private int lostSaves = 0;
 
     private final java.util.ArrayDeque<String> tapHist = new java.util.ArrayDeque<>();
+    private final StringBuilder gameLog = new StringBuilder();
+    private int glSteps = 0;
     private void ringSave(int steps) {
+        if (gameLog.length() > 0) {
+            final String gl = gameLog.toString(); gameLog.setLength(0);
+            final String nm = "game_" + new java.text.SimpleDateFormat("MMdd_HHmmss", java.util.Locale.US).format(new java.util.Date()) + "_" + steps + ".txt";
+            new Thread(() -> {
+                try (java.io.FileOutputStream fo = new java.io.FileOutputStream(new java.io.File(getExternalFilesDir(null), nm))) {
+                    fo.write(gl.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                } catch (Exception e) { writeLog("판 기록 저장 실패: " + e); }
+            }).start();
+        }
         StringBuilder sb = new StringBuilder("마지막 탭들:");
         synchronized (tapHist) { for (String x : tapHist) sb.append("\n  ").append(x); }
         writeLog(sb.toString());
