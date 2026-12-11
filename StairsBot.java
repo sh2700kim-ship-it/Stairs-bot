@@ -66,11 +66,8 @@ public final class StairsBot {
         this.versus = versus;
         V = new StairsVision(StairsData.block());
         exGem.add(gem); exGold.add(gold); exBoth.add(gem); exBoth.add(gold);
-        if (versus) {
-            queueMax = 5; evid = 0.8; earlyStuck = 99; lateStuck = 1.0; lateBest = 0.5; lateMargin = 0.2; giveupStuck = 1.8; giveupMargin = 0.08;
-        } else {
-            queueMax = 8; evid = 0.7; earlyStuck = 0.25; lateStuck = 0.7; lateBest = 0.4; lateMargin = 0.15; giveupStuck = 1.4; giveupMargin = 0.05;
-        }
+        // v1.22: 대결모드도 솔로(17927칸 신기록)와 같은 설정 사용
+        queueMax = 8; evid = 0.7; earlyStuck = 0.25; lateStuck = 0.7; lateBest = 0.4; lateMargin = 0.15; giveupStuck = 1.4; giveupMargin = 0.05;
         reset();
     }
 

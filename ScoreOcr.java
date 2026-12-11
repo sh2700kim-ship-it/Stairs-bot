@@ -15,8 +15,12 @@ public final class ScoreOcr {
             "#.##.##.####..#", "####..###..####", "####..####.####", "####.#..#..#..#",
             "####.#####.####", "####.####..#..#"};
 
+    /** 맨 앞 숫자를 못 읽었을 때 뒤쪽 숫자들 (값, 자리수). 다섯 자리 점수에서 맨 앞 '1' 을 놓치는 경우 대비 (v1.22) */
+    public static int lastTail = -1, lastTailN = 0;
+
     /** 확실히 읽었으면 점수, 아니면 -1 */
     public static int read(int[] px, int W, int H) {
+        lastTail = -1; lastTailN = 0;
         try {
             int[] v = read1(px, W, H, 115, 195, 27, 37, true);
             if (v == null) v = read1(px, W, H, 170, 235, 16, 28, false);
@@ -99,13 +103,18 @@ public final class ScoreOcr {
             }
             bx = keep;
         }
+        boolean tailOnly = false;
         for (int i = 1; i < bx.size(); i++) {
             int[] p = bx.get(i - 1), q = bx.get(i);
             double d = (q[0] + q[2]) - (p[0] + p[2]);
-            if (!(26 * sx * k <= d && d <= 38 * sx * k)) return null;
+            if (!(26 * sx * k <= d && d <= 38 * sx * k)) {
+                // 맨 앞 칸만 간격이 어긋나면(다섯 자리 맨 앞 '1') 그 칸을 빼고 뒤쪽만 읽음 → 칸수로 앞자리 복원
+                if (i == 1 && bx.size() >= 4) { bx = new ArrayList<>(bx.subList(1, bx.size())); i = 0; tailOnly = true; continue; }
+                return null;
+            }
         }
         StringBuilder s = new StringBuilder();
-        int worst = 0;
+        int worst = 0, worstTail = 0;
         double gw = 23 * sx * k;
         for (int[] q : bx) {
             int x = q[0], y = q[1], w = q[2], h = q[3], id = q[5];
@@ -135,11 +144,31 @@ public final class ScoreOcr {
                 for (int i = 0; i < 15; i++) if ((GL[d].charAt(i) == '#') != bits[i]) dd++;
                 if (dd < bestD) { bestD = dd; bestK = d; }
             }
+            if (s.length() > 0) worstTail = Math.max(worstTail, bestD);
             s.append(bestK);
             worst = Math.max(worst, bestD);
         }
+        if (tailOnly) {
+            if (lastTail < 0 && worst == 0 && s.length() >= 3) { lastTail = Integer.parseInt(s.toString()); lastTailN = s.length(); }
+            return null;
+        }
+        if (s.length() >= 3 && s.length() <= 7) {
+            if (lastTail >= 0) { } else if (worst == 0) { lastTail = Integer.parseInt(s.toString()); lastTailN = s.length(); }
+            else if (worstTail == 0 && s.length() >= 4) { lastTail = Integer.parseInt(s.substring(1)); lastTailN = s.length() - 1; }
+        }
         if (s.length() == 0 || s.length() > 7) return null;
         return new int[]{Integer.parseInt(s.toString()), worst};
+    }
+
+    /** 읽은 점수가 지금 칸수와 안 맞으면(앞자리 놓침) 뒤쪽 자리만으로 칸수에 맞춰 복원. 못 하면 원래 값 */
+    public static int fixWithSteps(int sc, int steps) {
+        if (steps < 1000) return sc;
+        if (sc >= 0 && steps - sc >= 0 && steps - sc <= 15) return sc;
+        if (lastTail < 0 || lastTailN < 3 || lastTailN > 6) return sc;
+        int m = 1;
+        for (int i = 0; i < lastTailN; i++) m *= 10;
+        int c = lastTail + m * (int) Math.round((steps - lastTail) / (double) m);
+        return (steps - c >= 0 && steps - c <= 15) ? c : sc;
     }
 
     private static double median(List<int[]> l, int idx) {
