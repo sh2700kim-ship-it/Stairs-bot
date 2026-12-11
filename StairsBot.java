@@ -89,6 +89,7 @@ public final class StairsBot {
         tLastTap = -9.0;
         cam[0] = cam[1] = 0;
         wmap.clear();
+        runBuf.clear(); runPrevE = null; runTapX = runTapY = 0; lastRunFix = -9;
     }
 
     /** 보너스(동전 먹기) 화면: 아래 가운데 큰 분홍 BONUS 버튼 (분홍 테두리 + 노란 글자) */
@@ -366,6 +367,39 @@ public final class StairsBot {
             } else lastChar = null;
         } else lastChar = null;
 
+        // ── 달리는 중 캐릭터 머리로 '한 칸 어긋남' 잡기 (v1.21)
+        //    머리는 항상 점수 칸(화면에 표시된 점수만큼 올라간 칸) 기준 (0, -136) 근처 (게임 3523칸 7436장: 가로 편차 12px).
+        //    카메라가 계단 한 칸만큼 착각하면 머리가 (±55, ±30) 만큼 꾸준히 어긋나 보임 → 최근 6장 중앙값으로 판단해 바로잡음.
+        if (RUN_FIX && started && endW != null && steps > 0) {
+            if (runPrevE != null && Math.abs(endW[0] - (runPrevE[0] + runTapX)) + Math.abs(endW[1] - (runPrevE[1] + runTapY)) > 6) runBuf.clear();
+            runPrevE = new double[]{endW[0], endW[1]}; runTapX = 0; runTapY = 0;
+            boolean scOk = scoreNow >= 0 && steps - scoreNow >= 0 && steps - scoreNow <= hist.size();
+            if (headNow != null && scOk) {
+                int k2 = steps - scoreNow, hs2 = 0;
+                for (int i = hist.size() - k2; i < hist.size(); i++) hs2 += hist.get(i);
+                double scx = endW[0] + cam[0] - hs2 * StairsVision.DX, scy = endW[1] + cam[1] + k2 * StairsVision.DY;
+                runBuf.add(new double[]{now, headNow[0] - scx, headNow[1] - scy});
+                while (runBuf.size() > 6 || (!runBuf.isEmpty() && now - runBuf.peekFirst()[0] > 0.6)) runBuf.pollFirst();
+                if (runBuf.size() == 6 && now - lastRunFix > 1.0) {
+                    double[] xs = new double[6], ys = new double[6]; int i = 0;
+                    for (double[] b : runBuf) { xs[i] = b[1]; ys[i] = b[2]; i++; }
+                    java.util.Arrays.sort(xs); java.util.Arrays.sort(ys);
+                    double mx = (xs[2] + xs[3]) / 2, my = (ys[2] + ys[3]) / 2 + 136;
+                    if (Math.abs(mx) > 33) {
+                        for (int sx_ = -1; sx_ <= 1; sx_ += 2) for (int sy_ = -1; sy_ <= 1; sy_ += 2) {
+                            double vx = sx_ * StairsVision.DX, vy = sy_ * StairsVision.DY;
+                            if (Math.abs(mx - vx) <= 22 && Math.abs(my - vy) <= 14 && now - lastRunFix > 1.0) {
+                                endW = new double[]{endW[0] + vx, endW[1] + vy};
+                                runPrevE = new double[]{endW[0], endW[1]};
+                                runBuf.clear(); lastRunFix = now; runFixes++; lostPx = 85;
+                                log.log(String.format(java.util.Locale.US, "달리는 중 캐릭터가 한 칸 어긋남 → 바로잡음 (%+.0f,%+.0f), 칸%d 점수%d", vx, vy, steps, scoreNow));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // ── 위치 다시 맞추기
         double tTap = Math.max(tLastTap, touch != null ? touch.lastExec() : -9.0);
         double maxDts = 0;
@@ -516,6 +550,7 @@ public final class StairsBot {
             ar.append(d > 0 ? "→" : "←");
         }
         endW = new double[]{endW[0] + sum * StairsVision.DX, endW[1] - full.size() * StairsVision.DY};
+        runTapX += sum * StairsVision.DX; runTapY -= full.size() * StairsVision.DY;
         if (steps > 2) firstConf = false;
         kind = ar + " (줄 " + (qlen + full.size()) + ", 누적 " + steps + ")";
     }
@@ -554,6 +589,7 @@ public final class StairsBot {
     }
 
     public static boolean CHAR_SYNC = System.getenv("NOCHAR") == null;
+    public static boolean CHAR_DBG = System.getenv("CHARDBG") != null;
     public int charSyncs = 0;
     /** 매 화면 상태 한 줄 (판 전체 기록용): 실제 화면 기준 줄끝·카메라·캐릭 머리 */
     public String frameState() {
@@ -562,6 +598,11 @@ public final class StairsBot {
         return String.format(java.util.Locale.US, "e %s c %.1f,%.1f h %s f%d", e, cam[0], cam[1], c, fineStill);
     }
     private double[] lastChar = null;
+    public static boolean RUN_FIX = System.getenv("NORUNFIX") == null;
+    private final java.util.ArrayDeque<double[]> runBuf = new java.util.ArrayDeque<>();
+    private double[] runPrevE = null, headNow = null;
+    private double runTapX = 0, runTapY = 0, lastRunFix = -9;
+    public int runFixes = 0;
     private double[] charNow = null;
     private int lastCharSteps = -1;
     private boolean[] cmask; private int[] cq;
@@ -594,8 +635,10 @@ public final class StairsBot {
             }
             if (a > bestA) { bestA = a; bx0 = mnx; bx1 = mxx; by0 = mny; by1 = mxy; }
         }
+        headNow = null;
         if (bestA < 150 * sc * sc || (by1 - by0) * 2 < 40 * sc) return null;
         double hx = (bx0 + bx1 + 1) * 1.0, hy = y0 + 2.0 * by0;      // 원래 좌표 (격자 2px)
+        headNow = new double[]{hx, hy};
         double sx = hx - 2 * sc, sy = hy + 159 * sc;
         double[] best = null; double bd = 1e9;
         for (double[] b : V.blocks) {
@@ -603,6 +646,11 @@ public final class StairsBot {
                 double d = Math.abs(b[0] - sx) + Math.abs(b[1] - sy);
                 if (d < bd) { bd = d; best = b; }
             }
+        }
+        if (CHAR_DBG) {
+            double[] nb = null; double nd = 1e9;
+            for (double[] b : V.blocks) { double d = Math.abs(b[0] - sx) + Math.abs(b[1] - sy); if (d < nd) { nd = d; nb = b; } }
+            System.err.printf(java.util.Locale.US, "CHAR head(%.0f,%.0f) h=%d area=%d want(%.0f,%.0f) nearest(%s)%n", hx, hy, (by1 - by0) * 2, bestA, sx, sy, nb == null ? "-" : String.format(java.util.Locale.US, "%.0f,%.0f", nb[0], nb[1]));
         }
         if (best == null) return null;
         return new double[]{hx, hy, best[0], best[1]};
