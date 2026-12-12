@@ -377,7 +377,7 @@ public final class StairsBot {
                 double scx = endW[0] + cam[0] - hs2 * StairsVision.DX, scy = endW[1] + cam[1] + k2 * StairsVision.DY;
                 runBuf.add(new double[]{now, headNow[0] - scx, headNow[1] - scy});
                 while (runBuf.size() > 6 || (!runBuf.isEmpty() && now - runBuf.peekFirst()[0] > 0.6)) runBuf.pollFirst();
-                if (runBuf.size() == 6 && now - lastRunFix > 1.0) {
+                if (runBuf.size() == 6 && now - lastRunFix > 0.3) {
                     double[] xs = new double[6], ys = new double[6]; int i = 0;
                     for (double[] b : runBuf) { xs[i] = b[1]; ys[i] = b[2]; i++; }
                     java.util.Arrays.sort(xs); java.util.Arrays.sort(ys);
@@ -385,7 +385,7 @@ public final class StairsBot {
                     if (Math.abs(mx) > 33) {
                         for (int sx_ = -1; sx_ <= 1; sx_ += 2) for (int sy_ = -1; sy_ <= 1; sy_ += 2) {
                             double vx = sx_ * StairsVision.DX, vy = sy_ * StairsVision.DY;
-                            if (Math.abs(mx - vx) <= 22 && Math.abs(my - vy) <= 14 && now - lastRunFix > 1.0) {
+                            if (Math.abs(mx - vx) <= 22 && Math.abs(my - vy) <= 14 && now - lastRunFix > 0.3) {
                                 endW = new double[]{endW[0] + vx, endW[1] + vy};
                                 runPrevE = new double[]{endW[0], endW[1]};
                                 runBuf.clear(); lastRunFix = now; runFixes++; lostPx = 85;
