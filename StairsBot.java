@@ -364,6 +364,24 @@ public final class StairsBot {
             } else lastChar = null;
         } else lastChar = null;
 
+        // ── 눌렀는데 게임이 안 받아준 탭 되돌리기 (v1.24)
+        //    31584칸 판: 31575칸에서 탭 하나가 안 먹혀 봇이 센 칸수가 점수보다 1 많은 채로 진행 →
+        //    캐릭터 위치 바로잡기가 꺼지고, 마지막엔 '아직 1칸 남았다'고 기다리다 게이지가 다 닳아 죽음
+        if (scoreNow != lastScoreSeen) { lastScoreSeen = scoreNow; lastScoreT = now; }
+        if (LOST_FIX && started && endW != null && scoreNow > 0 && touch != null && touch.qlen() == 0) {
+            int lostN = steps - scoreNow;
+            double sinceExec = now - Math.max(tLastTap, touch.lastExec());
+            if (lostN >= 1 && lostN <= 3 && lostN <= hist.size() && sinceExec > 0.3 && now - lastScoreT > 0.3) {
+                int sumD = 0;
+                for (int i = 0; i < lostN; i++) sumD += hist.remove(hist.size() - 1);
+                endW = new double[]{endW[0] - sumD * StairsVision.DX, endW[1] + lostN * StairsVision.DY};
+                steps = scoreNow;
+                runBuf.clear(); runPrevE = null;
+                lostTaps += lostN;
+                log.log(String.format(java.util.Locale.US, "탭 %d개가 안 먹힘 (점수 %d에서 멈춤) → 칸수 되돌리고 다시 누름", lostN, scoreNow));
+            }
+        }
+
         // ── 달리는 중 캐릭터 머리로 '한 칸 어긋남' 잡기 (v1.21)
         //    머리는 항상 점수 칸(화면에 표시된 점수만큼 올라간 칸) 기준 (0, -136) 근처 (게임 3523칸 7436장: 가로 편차 12px).
         //    카메라가 계단 한 칸만큼 착각하면 머리가 (±55, ±30) 만큼 꾸준히 어긋나 보임 → 최근 6장 중앙값으로 판단해 바로잡음.
@@ -599,7 +617,10 @@ public final class StairsBot {
     private final java.util.ArrayDeque<double[]> runBuf = new java.util.ArrayDeque<>();
     private double[] runPrevE = null, headNow = null;
     private double runTapX = 0, runTapY = 0, lastRunFix = -9;
-    public int runFixes = 0;
+    public static boolean LOST_FIX = false;   // v1.24 안 먹힌 탭 되돌리기: 신기록(v1.23) 기준 유지 위해 꺼 둠
+    public int runFixes = 0, lostTaps = 0;
+    private int lastScoreSeen = -9;
+    private double lastScoreT = 0;
     private double[] charNow = null;
     private int lastCharSteps = -1;
     private boolean[] cmask; private int[] cq;

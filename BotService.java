@@ -56,6 +56,7 @@ public class BotService extends Service {
     private volatile boolean versus = false;
     private volatile boolean observe = false;   // 관찰 모드: 누르지 않고 화면만 저장 (PC 봇과 비교용)
     private volatile StairsBot bot = new StairsBot(false);
+    private boolean renewBot = false;
     private int pw, ph, sw, sh, cw, ch;
     private int[] px;
     private byte[] buf;
@@ -99,7 +100,11 @@ public class BotService extends Service {
     private String[] ringTxt = new String[RING];
     private int ringI = 0, ringN = 0, gameNo = 0;
 
+    /** v1.25: 기록(로그·장면 jpg) 저장 끔 — 폰에 파일이 쌓이지 않고 매 화면 복사 작업도 없앰 */
+    static final boolean SAVE_LOGS = false;
+
     private void ringPut(StairsBot b, double now) {
+        if (!SAVE_LOGS) return;
         int hw = pw / 2, hh = ph / 2;
         if (ring == null) ring = new int[RING][hw * hh];
         int[] d = ring[ringI];
@@ -132,6 +137,7 @@ public class BotService extends Service {
     private final StringBuilder gameLog = new StringBuilder();
     private int glSteps = 0, glPart = 0;
     private void ringSave(int steps) {
+        if (!SAVE_LOGS) return;
         if (gameLog.length() > 0) {
             final String gl = gameLog.toString(); gameLog.setLength(0);
             final String nm = "game_" + new java.text.SimpleDateFormat("MMdd_HHmmss", java.util.Locale.US).format(new java.util.Date()) + "_" + steps + ".txt";
@@ -148,6 +154,7 @@ public class BotService extends Service {
     }
 
     private void ringSave(String prefix, String tag) {
+        if (!SAVE_LOGS) return;
         if (ring == null || ringN == 0) return;
         final int hw = pw / 2, hh = ph / 2, n = ringN, start = (ringI - ringN + RING) % RING;
         final int[][] copy = new int[n][];
@@ -234,6 +241,7 @@ public class BotService extends Service {
         Intent data = intent.getParcelableExtra("data");
         MediaProjectionManager mpm = (MediaProjectionManager) getSystemService(Context.MEDIA_PROJECTION_SERVICE);
         projection = mpm.getMediaProjection(code, data);
+        if (!SAVE_LOGS) new Thread(this::clearOldLogs).start();   // 예전 기록 파일 정리 (앱 전용 폴더만)
         if (projection == null) { stopSelf(); return START_NOT_STICKY; }
         worker = new HandlerThread("stairs");
         worker.start();
@@ -334,8 +342,19 @@ public class BotService extends Service {
         @Override public double lastExec() { return lastExec; }
     };
 
+    private void clearOldLogs() {
+        java.io.File dir = getExternalFilesDir(null);
+        if (dir != null) delTree(dir, false);
+    }
+    private static void delTree(java.io.File f, boolean self) {
+        java.io.File[] ch = f.listFiles();
+        if (ch != null) for (java.io.File c : ch) delTree(c, true);
+        if (self) f.delete();
+    }
+
     /** 기록: 폰의 Android/data/com.stairsbot/files/stairs_*.txt (PC 의 pull_stairs_log.bat 로 가져감) */
     private synchronized void writeLog(String s) {
+        if (!SAVE_LOGS) return;
         try {
             if (logW == null) {
                 java.io.File dir = getExternalFilesDir(null);
@@ -435,20 +454,22 @@ public class BotService extends Service {
             ringSave(n);
             b.ended = null;
             if (n > best) best = n;
+            renewBot = true;     // 판이 끝날 때마다 봇을 새로 만들어 이전 판 상태를 모두 비움
             getSharedPreferences("stairs", MODE_PRIVATE).edit().putInt("best", best).apply();
         }
+        if (renewBot && b.ended == null) { renewBot = false; bot = newBot(); }
         if (b.startFacingChanged) {
             b.startFacingChanged = false;
             getSharedPreferences("stairs", MODE_PRIVATE).edit().putInt("startFacing", StairsBot.startFacing).apply();
         }
-        if (b.steps != before) writeLog("칸 " + b.steps + " 점수 " + b.scoreNow + " " + b.kind);
+        if (SAVE_LOGS && b.steps != before) writeLog("칸 " + b.steps + " 점수 " + b.scoreNow + " " + b.kind);
         frames++;
         long t = SystemClock.elapsedRealtime();
         if (t - statT > 700) {
             fps = frames * 1000.0 / Math.max(1, t - statT);
             frames = 0; statT = t;
             updateStatus(String.format(java.util.Locale.KOREA, "%.0ffps %d칸 최고%d", fps, b.steps, best));
-            writeLog(String.format(java.util.Locale.US, "속도 %.0ffps 점수읽기 %.1fms 판단 %.1fms (계단찾기 %.1f 카메라 %.1f) 모양%d개 줄%d",
+            if (SAVE_LOGS) writeLog(String.format(java.util.Locale.US, "속도 %.0ffps 점수읽기 %.1fms 판단 %.1fms (계단찾기 %.1f 카메라 %.1f) 모양%d개 줄%d",
                     fps, msOcr, msStep, b.V.msMatch, b.V.msShift, b.V.bank.size(), touch.qlen()));
         }
     }
@@ -481,9 +502,7 @@ public class BotService extends Service {
         mode.setText("솔로");
         mode.setOnClickListener(v -> {
             // 솔로 → 대결 → 관찰 → 솔로
-            if (!versus && !observe) { versus = true; }
-            else if (versus) { versus = false; observe = true; }
-            else { observe = false; }
+            versus = !versus; observe = false;     // v1.25: 솔로 ↔ 대결 (관찰 모드 뺌)
             mode.setText(observe ? "관찰" : versus ? "대결" : "솔로");
             clearTaps();
             bot = newBot();
